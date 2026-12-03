@@ -192,6 +192,10 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         # 无显式锚时回退最近入站锚（仅限无 metadata 的回合内帧；
         # cron/notify 等带标记投递不回退，防错锚到旧用户消息）。
         self._inbound_anchor: dict[str, tuple[str, float]] = {}
+        # v2.0.36 话题模式群：入站消息 ID → 所属话题 ID（仅 omt_）。hermes 本体只对
+        # 平台名恰为 feishu 的事件补话题元数据，本平台拿不到 → 插件自记；按消息 ID
+        # 建键（非 chat_id）：同群多话题并发时按锚点消息找话题，不串话题。
+        self._inbound_thread: dict[str, tuple[str, float]] = {}
         # v2.0.31 页脚 model 会话化：chat_id → session_key（入站时记录），
         # 供 _resolve_session_model 查会话级 /model override。
         self._session_keys: dict[str, str] = {}
@@ -221,6 +225,7 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
             build_final_card=self._card_factory.final,
             config=self._card_config,
             model_resolver=self._resolve_session_model,
+            thread_resolver=self._thread_for_anchor,
         )
         # 不再注册 reasoning 隐藏流 / 工具耗时等增强钩子——
         # 本插件定位与内置飞书平台一致：仅做消息→卡片封装。
@@ -294,6 +299,15 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
             return cached[0]
         return None
 
+    def _thread_for_anchor(self, anchor: str | None) -> str | None:
+        """v2.0.36：锚点消息所属话题 ID（omt_）；未记录/非 om_ 锚 → None."""
+        mid = str(anchor or "").strip()
+        if not mid.startswith("om_"):
+            return None
+        # 防御：bare __new__ 构造（旧测试/独立使用）可能无该属性
+        cached = getattr(self, "_inbound_thread", {}).get(mid)
+        return cached[0] if cached else None
+
     async def _handle_message_with_guards(self, event: Any) -> None:
         """v2.0.31 入站锚存根：记录触发消息 ID 供出站 send() 无锚时回退.
 
@@ -312,6 +326,18 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
                                 key=lambda k: self._inbound_anchor[k][1])
                 for k in oldest[: len(oldest) // 2]:
                     self._inbound_anchor.pop(k, None)
+        # v2.0.36：记录入站消息所属话题（话题模式群 thread_id=omt_...；普通群/私聊
+        # 为 None 不记）。淘汰方式同 _inbound_anchor。
+        thread_id = str(getattr(getattr(event, "source", None), "thread_id", "") or "").strip()
+        if mid.startswith("om_") and thread_id.startswith("omt_"):
+            threads = getattr(self, "_inbound_thread", None)
+            if threads is None:  # 防御：bare __new__ 构造（旧测试/独立使用）
+                threads = self._inbound_thread = {}
+            threads[mid] = (thread_id, time.monotonic())
+            if len(threads) > _ANCHOR_CACHE_MAX:
+                oldest = sorted(threads, key=lambda k: threads[k][1])
+                for k in oldest[: len(oldest) // 2]:
+                    threads.pop(k, None)
         # v2.0.31 页脚 model 会话化：记录本 chat 的 session_key（官方
         # build_session_key 单一事实源；失败不影响入站管线）。
         try:
@@ -481,9 +507,18 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
 
         if gate == "cron":
             title, wrapped_id, body = parse_cron_delivery(content)
-            card = build_cron_card(
-                body, title=title or "Cronjob", job_id=job_id or wrapped_id,
-            )
+            # 本地补丁（2026-12-02，用户需求）：标题/job_id 页脚跟随官方
+            # wrap_response——仅当投递内容带官方包装头（title 非空）时显示；
+            # wrap_response=off 的任务只出正文卡，不再强补 "Cronjob" 标题与页脚。
+            if title:
+                card = build_cron_card(body, title=title, job_id=job_id or wrapped_id)
+            else:
+                from ..cardkit.special import build_cron_pretty_card
+                head, foot, failed = _cron_card_meta(job_id or wrapped_id, body)
+                if head:
+                    card = build_cron_pretty_card(body, title=head, footer=foot, is_error=failed)
+                else:
+                    card = build_cron_card(body)
         else:
             card = build_gateway_card(content)
         thread_id = str(meta.get("thread_id") or "").strip()
@@ -496,6 +531,13 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         # 异常仅记日志、message_id 置空，统一落下方直发位。直发再失败才上抛
         # （send() 捕获回落原生路径，降级红线不变）。
         message_id: str | None = None
+        # v2.0.36 话题模式群：锚所属话题（入站记录）优先，其次 metadata 的
+        # omt_ thread_id；om_ 形 thread_id 走下方 root 消息续投分支（原语义），不视为话题。
+        topic: str | None = None
+        if not thread_id.startswith("om_"):
+            topic = self._thread_for_anchor(reply_anchor)
+            if not topic and thread_id.startswith("omt_"):
+                topic = thread_id
         if thread_id.startswith("om_"):
             # 话题/线程续投：官方 thread_id 在飞书即 root 消息 id → 线程内回复卡
             try:
@@ -508,7 +550,10 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
                 )
         elif reply_anchor.startswith("om_"):
             try:
-                message_id = await client.reply_card(reply_anchor, card)
+                if topic:
+                    message_id = await client.reply_card(reply_anchor, card, reply_in_thread=True)
+                else:
+                    message_id = await client.reply_card(reply_anchor, card)
             except Exception:
                 _logger.warning(
                     "feishu-streaming: oneshot reply card failed (anchor=%s) "
@@ -516,7 +561,10 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
                     reply_anchor[:20], exc_info=True,
                 )
         if not message_id:
-            message_id = await client.send_card_to_chat(chat_id, card)
+            if topic:
+                message_id = await client.send_card_to_chat(chat_id, card, thread_id=topic)
+            else:
+                message_id = await client.send_card_to_chat(chat_id, card)
         _logger.info(
             "feishu-streaming: oneshot card delivered (%s) chat=%s job=%s msg=%s",
             gate, chat_id[:12], job_id[:12] or "-", str(message_id or "")[:16],
@@ -693,6 +741,41 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
     # 曾自建的 clarify.py 平行协议（自有状态字典 + select/input_submit
     # token + _handle_card_action_event 旁路入口）与内置同步路由撞键：
     # 点击先被内置 handler 按空状态静默丢弃，插件入口成死代码（2026-11-06 实测）。
+    def _clarify_topic_metadata(
+        self, chat_id: str, metadata: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """v2.0.36：clarify 选项卡话题元数据补齐（话题模式群卡片留在原话题）.
+
+        选项卡由内置 _send_interactive_card → _send_raw_message 发出，后者仅凭
+        metadata.thread_id 决定 reply_in_thread / 话题直发；hermes 本体不给
+        feishu-streaming 补 thread 元数据 → 插件按锚（metadata 锚优先，否则
+        最近入站锚，同 _resolve_outbound_anchor）查入站记录的话题补上。
+        话题未知 → 原样返回（普通群/私聊零变化）。
+        已有 thread_id 时：om_ 形（cron root 消息语义）原样不动；其余仅按显式锚
+        （metadata.reply_to_message_id）解析，锚话题已知则以锚为准覆盖冲突值
+        （同群双话题不串），未知则保留原值（不回退最近入站锚，防串到别的话题）。
+        开放式 clarify（无 choices）走本插件 send()，由 oneshot/composer 按锚解析，
+        不在此注入（避免 metadata 非空改变 plain 升格判定）。
+        """
+        try:
+            meta = metadata if isinstance(metadata, dict) else {}
+            existing = str(meta.get("thread_id") or "").strip()
+            if existing.startswith("om_"):
+                return metadata
+            anchor = str(meta.get("reply_to_message_id") or "").strip()
+            if not anchor and not existing:
+                anchor = str(self._resolve_outbound_anchor(chat_id, None, None) or "")
+            topic = self._thread_for_anchor(anchor)
+            if not topic or topic == existing:
+                return metadata
+            enriched = dict(meta)
+            enriched["thread_id"] = topic
+            enriched["reply_to_message_id"] = anchor
+            return enriched
+        except Exception:  # noqa: BLE001 — 话题补齐尽力而为，失败维持原 metadata
+            _logger.debug("feishu-streaming: clarify topic metadata skipped", exc_info=True)
+            return metadata
+
     async def send_clarify(
         self, chat_id: str, question: str, choices: list | None, clarify_id: str,
         session_key: str | None = None, metadata: dict[str, Any] | None = None, **kwargs: Any,
@@ -710,6 +793,8 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         except Exception:
             _logger.debug(
                 "feishu-streaming: clarify suspend skipped chat=%s", chat_id, exc_info=True)
+        if choices:
+            metadata = self._clarify_topic_metadata(chat_id, metadata)
         return await super().send_clarify(
             chat_id, question, choices, clarify_id, session_key=session_key,
             metadata=metadata, **kwargs,
@@ -731,6 +816,58 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
             "feishu-streaming: card action %r suppressed (no /card synthesis)", action_tag,
         )
         return
+
+
+# 本地补丁（2026-12-02，用户需求）：wrap_response=off 的 cron 卡头尾元数据。
+# 尽力而为、永不抛异常：拿不到任务名时返回 ("", "", False)，调用方回落纯正文卡。
+def _cron_card_meta(job_id: str, body: str) -> tuple[str, str, bool]:
+    try:
+        job_id = (job_id or "").strip()
+        if not job_id:
+            return "", "", False
+        job: dict[str, Any] = {}
+        try:
+            from cron.jobs import get_job  # type: ignore[import-not-found]
+
+            job = get_job(job_id) or {}
+        except Exception:  # noqa: BLE001
+            job = {}
+        name = str(job.get("name") or "").strip()
+        if not name:
+            return "", "", False
+        parts: list[str] = []
+        now = time.time()
+        parts.append("完成于 " + time.strftime("%m-%d %H:%M", time.localtime(now)))
+        try:
+            from cron import scheduler as _sch  # type: ignore[import-not-found]
+
+            started = None
+            for key, ts in list(getattr(_sch, "_running_since", {}).items()):
+                if isinstance(key, tuple) and key and key[-1] == job_id:
+                    started = ts
+                    break
+            if started:
+                secs = max(0, int(now - started))
+                parts.append(f"耗时 {secs // 60}分{secs % 60:02d}秒" if secs >= 60 else f"耗时 {secs}秒")
+        except Exception:  # noqa: BLE001
+            pass
+        if job.get("no_agent"):
+            parts.append("脚本任务")
+        else:
+            model = str(job.get("model") or "").strip()
+            if not model:
+                try:
+                    from gateway.run import _resolve_gateway_model  # type: ignore[import-not-found]
+
+                    model = str(_resolve_gateway_model() or "").strip()
+                except Exception:  # noqa: BLE001
+                    model = ""
+            if model:
+                parts.append(model.split("/")[-1])
+        failed = (body or "").lstrip().startswith(("⚠️ Cron ", "❌"))
+        return name, " · ".join(parts), failed
+    except Exception:  # noqa: BLE001 — 卡片装饰失败绝不影响投递
+        return "", "", False
 
 
 def _strip_internal(metadata: dict[str, Any] | None) -> dict[str, Any] | None:

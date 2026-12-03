@@ -223,6 +223,18 @@ def _is_transient_error(e: FeishuAPIError) -> bool:
         return sub is not None and sub not in (CARDKIT_ELEMENT_LIMIT, CARDKIT_CARD_SIZE)
     return False
 
+
+def _direct_target(chat_id: str, thread_id: str | None) -> tuple[str, str]:
+    """v2.0.36：直发目标解析——omt_ 话题 ID 投话题，否则投会话（原行为）.
+
+    镜像内置飞书 _send_raw_message 的话题直发分支（receive_id=thread_id,
+    receive_id_type="thread_id"）：话题模式群里 chat_id 直发会另起新话题。
+    """
+    tid = str(thread_id or "").strip()
+    if tid.startswith("omt_"):
+        return tid, "thread_id"
+    return chat_id, "chat_id"
+
 class FeishuClient:
     """飞书 REST API 封装 — 基于 lark-oapi SDK."""
 
@@ -328,14 +340,21 @@ class FeishuClient:
     def _dumps(obj: Any) -> str:
         return json.dumps(obj, ensure_ascii=False)
 
-    async def send_card_to_chat(self, chat_id: str, card: dict[str, Any]) -> str:
-        """发送独立卡片到聊天（非回复），返回 message_id."""
+    async def send_card_to_chat(
+        self, chat_id: str, card: dict[str, Any], *, thread_id: str | None = None,
+    ) -> str:
+        """发送独立卡片到聊天（非回复），返回 message_id.
+
+        v2.0.36：thread_id 为 omt_ 话题 ID 时改投话题（receive_id_type=thread_id），
+        话题模式群里兜底直发不再另起新话题；否则行为不变。
+        """
+        receive_id, receive_id_type = _direct_target(chat_id, thread_id)
         request = (
             CreateMessageRequest.builder()
-            .receive_id_type("chat_id")
+            .receive_id_type(receive_id_type)
             .request_body(
                 CreateMessageRequestBody.builder()
-                .receive_id(chat_id)
+                .receive_id(receive_id)
                 .msg_type("interactive")
                 .content(self._dumps(card))
                 .build()
@@ -348,12 +367,20 @@ class FeishuClient:
             return str(resp.data.message_id)
         raise FeishuAPIError("send_card_to_chat: response missing message_id")
 
-    async def reply_card(self, message_id: str, card: dict[str, Any]) -> str:
-        """回复消息，返回 message_id."""
+    async def reply_card(
+        self, message_id: str, card: dict[str, Any], *, reply_in_thread: bool = False,
+    ) -> str:
+        """回复消息，返回 message_id.
+
+        v2.0.36：reply_in_thread=True 时回复落在原话题内（话题模式群）。
+        """
+        body = ReplyMessageRequestBody.builder().msg_type("interactive").content(self._dumps(card))
+        if reply_in_thread:
+            body = body.reply_in_thread(True)
         request = (
             ReplyMessageRequest.builder()
             .message_id(message_id)
-            .request_body(ReplyMessageRequestBody.builder().msg_type("interactive").content(self._dumps(card)).build())
+            .request_body(body.build())
             .build()
         )
         resp = await self._client.im.v1.message.areply(request)
@@ -362,17 +389,24 @@ class FeishuClient:
             return str(resp.data.message_id)
         raise FeishuAPIError("reply_card: response missing message_id")
 
-    async def reply_text(self, message_id: str, text: str) -> str:
-        """回复纯文本消息，返回 message_id."""
+    async def reply_text(
+        self, message_id: str, text: str, *, reply_in_thread: bool = False,
+    ) -> str:
+        """回复纯文本消息，返回 message_id.
+
+        v2.0.36：reply_in_thread=True 时回复落在原话题内（话题模式群）。
+        """
+        body = (
+            ReplyMessageRequestBody.builder()
+            .msg_type("text")
+            .content(self._dumps({"text": text}))
+        )
+        if reply_in_thread:
+            body = body.reply_in_thread(True)
         request = (
             ReplyMessageRequest.builder()
             .message_id(message_id)
-            .request_body(
-                ReplyMessageRequestBody.builder()
-                .msg_type("text")
-                .content(self._dumps({"text": text}))
-                .build()
-            )
+            .request_body(body.build())
             .build()
         )
         resp = await self._client.im.v1.message.areply(request)
@@ -381,17 +415,24 @@ class FeishuClient:
             return str(resp.data.message_id)
         raise FeishuAPIError("reply_text: response missing message_id")
 
-    async def reply_card_by_id(self, message_id: str, card_id: str) -> str:
-        """通过 card_id 回复 CardKit 卡片消息，返回 message_id."""
+    async def reply_card_by_id(
+        self, message_id: str, card_id: str, *, reply_in_thread: bool = False,
+    ) -> str:
+        """通过 card_id 回复 CardKit 卡片消息，返回 message_id.
+
+        v2.0.36：reply_in_thread=True 时回复落在原话题内（话题模式群）。
+        """
+        body = (
+            ReplyMessageRequestBody.builder()
+            .msg_type("interactive")
+            .content(self._dumps({"type": "card", "data": {"card_id": card_id}}))
+        )
+        if reply_in_thread:
+            body = body.reply_in_thread(True)
         request = (
             ReplyMessageRequest.builder()
             .message_id(message_id)
-            .request_body(
-                ReplyMessageRequestBody.builder()
-                .msg_type("interactive")
-                .content(self._dumps({"type": "card", "data": {"card_id": card_id}}))
-                .build()
-            )
+            .request_body(body.build())
             .build()
         )
         resp = await self._client.im.v1.message.areply(request)
@@ -400,19 +441,24 @@ class FeishuClient:
             return str(resp.data.message_id)
         raise FeishuAPIError("reply_card_by_id: response missing message_id")
 
-    async def send_card_by_id_to_chat(self, chat_id: str, card_id: str) -> str:
+    async def send_card_by_id_to_chat(
+        self, chat_id: str, card_id: str, *, thread_id: str | None = None,
+    ) -> str:
         """v1.8.3 (issue #18-3): 按 card_id 直发 CardKit 卡片实体到会话（非回复）。
 
         用于回复目标不是合法 om_ 消息 id 的场景（如 /background 任务的合成
         task_id）：reply API 对非 om_ id 必然报 99992354，此时会话内直接
         发送是唯一正确的投递通道。
+
+        v2.0.36：thread_id 为 omt_ 话题 ID 时改投话题（同 send_card_to_chat）。
         """
+        receive_id, receive_id_type = _direct_target(chat_id, thread_id)
         request = (
             CreateMessageRequest.builder()
-            .receive_id_type("chat_id")
+            .receive_id_type(receive_id_type)
             .request_body(
                 CreateMessageRequestBody.builder()
-                .receive_id(chat_id)
+                .receive_id(receive_id)
                 .msg_type("interactive")
                 .content(self._dumps({"type": "card", "data": {"card_id": card_id}}))
                 .build()
@@ -425,14 +471,20 @@ class FeishuClient:
             return str(resp.data.message_id)
         raise FeishuAPIError("send_card_by_id_to_chat: response missing message_id")
 
-    async def send_text_to_chat(self, chat_id: str, text: str) -> str:
-        """v1.8.3 (issue #18-3): 直发纯文本到会话（非回复），返回 message_id."""
+    async def send_text_to_chat(
+        self, chat_id: str, text: str, *, thread_id: str | None = None,
+    ) -> str:
+        """v1.8.3 (issue #18-3): 直发纯文本到会话（非回复），返回 message_id.
+
+        v2.0.36：thread_id 为 omt_ 话题 ID 时改投话题（同 send_card_to_chat）。
+        """
+        receive_id, receive_id_type = _direct_target(chat_id, thread_id)
         request = (
             CreateMessageRequest.builder()
-            .receive_id_type("chat_id")
+            .receive_id_type(receive_id_type)
             .request_body(
                 CreateMessageRequestBody.builder()
-                .receive_id(chat_id)
+                .receive_id(receive_id)
                 .msg_type("text")
                 .content(self._dumps({"text": text}))
                 .build()

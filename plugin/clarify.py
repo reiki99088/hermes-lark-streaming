@@ -175,8 +175,40 @@ async def send_clarify_card(
     if metadata and isinstance(metadata, dict):
         reply_to = metadata.get("reply_to") or metadata.get("message_id")
 
+    # v2.0.36 话题模式群：锚所属话题（adapter 入站记录）优先，其次 metadata 的
+    # omt_ thread_id；能拿到话题时 reply 带 reply_in_thread / 直发投话题。
+    topic: str | None = None
+    resolver = getattr(adapter, "_thread_for_anchor", None)
+    if reply_to and callable(resolver):
+        try:
+            topic = str(resolver(reply_to) or "").strip() or None
+        except Exception:  # noqa: BLE001 — 话题解析失败按无话题处理（旧行为）
+            topic = None
+    if not topic and metadata and isinstance(metadata, dict):
+        topic = str(metadata.get("thread_id") or "").strip() or None
+    if topic and not topic.startswith("omt_"):
+        topic = None
+
+    card_msg_id: Any = None
     if reply_to:
-        card_msg_id = await client.reply_card(reply_to, card)
+        # v2.0.36：reply 失败（锚消息被删/非法等）不再直接失败——记日志后直发同一张卡
+        # （话题已解析则投话题），内容永不丢红线；直发 ID 与成功路径同样记入下方状态。
+        try:
+            if topic:
+                card_msg_id = await client.reply_card(reply_to, card, reply_in_thread=True)
+            else:
+                card_msg_id = await client.reply_card(reply_to, card)
+        except Exception:
+            _logger.warning(
+                "clarify: reply card failed (anchor=%s) — fallback to direct send",
+                str(reply_to)[:20], exc_info=True,
+            )
+            if topic:
+                card_msg_id = await client.send_card_to_chat(chat_id, card, thread_id=topic)
+            else:
+                card_msg_id = await client.send_card_to_chat(chat_id, card)
+    elif topic:
+        card_msg_id = await client.send_card_to_chat(chat_id, card, thread_id=topic)
     else:
         card_msg_id = await client.send_card_to_chat(chat_id, card)
 

@@ -200,6 +200,41 @@ def build_cron_card(content: str, *, title: str = "", job_id: str = "") -> dict[
         card["body"]["elements"].append({"tag": "markdown", "content": " "})
     return card
 
+# 本地补丁（2026-12-02，用户需求）：wrap_response=off 的 cron 推送卡——
+# 彩色卡片头（任务名）+ 灰色页脚（完成时间 · 耗时 · 模型），不显示 job_id。
+_CRON_HEADER_TEMPLATE = "blue"
+
+
+def build_cron_pretty_card(
+    content: str,
+    *,
+    title: str,
+    footer: str = "",
+    template: str = _CRON_HEADER_TEMPLATE,
+    is_error: bool = False,
+) -> dict[str, Any]:
+    card = build_cron_card(content)
+    card["header"] = {
+        "title": {"tag": "plain_text", "content": title},
+        "template": "red" if is_error else (template or _CRON_HEADER_TEMPLATE),
+        "icon": {"tag": "standard_icon", "token": "alarm-clock_outlined"},
+    }
+    card.setdefault("config", {})["summary"] = {"content": title}
+    if footer.strip():
+        card["body"]["elements"].append({"tag": "hr"})
+        card["body"]["elements"].append({
+            "tag": "div",
+            "icon": {"tag": "standard_icon", "token": "time_outlined", "color": "grey"},
+            "text": {
+                "tag": "plain_text",
+                "content": footer.strip(),
+                "text_color": "grey",
+                "text_size": "notation",
+            },
+        })
+    return card
+
+
 def build_gateway_card(content: str, *, category: str = "", status_label: str = "", status_emoji: str = "") -> dict[str, Any]:
     """Gateway-internal message card — lightweight, static, no streaming. For slash
     command replies, auth, session, errors. category retained for reaction routing."""

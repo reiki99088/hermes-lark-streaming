@@ -1,5 +1,19 @@
 # 更新日志
 
+## v2.0.36（2026-12-03）
+
+> 取证：飞书「话题模式」群里用户在话题（`thread_id=omt_...`）内发消息，插件每张卡（流式回合卡 / 一次性定稿卡 / clarify 卡）都在群里另起新话题。根因：插件全部回复走 `ReplyMessageRequestBody` 从不设 `reply_in_thread`；reply 失败的直发兜底用 `receive_id_type=chat_id`；hermes 本体只对平台名恰为 `feishu` 的事件补话题元数据，本插件拿不到。参考内置飞书 `adapter._send_raw_message` 话题分支对齐。
+
+| 类型 | 变更 |
+|------|------|
+| 修复 | **话题模式群回复卡片留在原话题内**：入站 `_handle_message_with_guards` 按「消息 ID → 话题 ID（仅 `omt_`）」记录（按消息而非 chat 建键，同群多话题并发不串话题；容量上限淘汰同 `_inbound_anchor`）。出站按锚点所属话题：reply 带 `reply_in_thread=True`，reply 失败直发兜底改投 `receive_id=thread_id, receive_id_type="thread_id"`（内容永不丢红线不变） |
+| 修复 | 接线覆盖全部回复/兜底位：`FrameComposer` 新增可选 `thread_resolver`（adapter 注入 `_thread_for_anchor`）供 `_create_card`；`_send_oneshot_card` 的 reply_anchor 分支 + 直发兜底（metadata `thread_id` 为 `omt_` 也视为话题；`om_` root 消息续投分支保持原语义）；`clarify.send_clarify_card`；生产 clarify 选项卡走内置 `_send_interactive_card`（仅凭 metadata.thread_id 决定话题），`send_clarify` 在话题已知时补 `thread_id`/`reply_to_message_id`（开放式 clarify 经本插件 `send()` 已按锚解析，不注入） |
+| 接口 | `FeishuClient.reply_card / reply_text / reply_card_by_id` 新增关键字参数 `reply_in_thread=False`；`send_card_to_chat / send_card_by_id_to_chat / send_text_to_chat` 新增 `thread_id=None`（仅 `omt_` 生效）。默认值下请求体与旧版逐字节一致 |
+| 修复 | 审计补缺三处：composer 无锚流式/进度首帧透传 metadata 显式 `omt_` `thread_id` 建卡直投话题（优先级：锚点所属话题 > metadata `omt_`）；`send_clarify_card` reply 失败记日志后直发同一张卡（话题已解析则投话题），直发消息 ID 同样记入 clarify 状态；`send_clarify` 先按显式锚解析话题，已知时覆盖 metadata 中冲突的 `omt_`（同群双话题不串），`om_` 形 `thread_id`（cron root 语义）原样保留，锚话题未知时保留原值（不回退最近入站锚）；测试增至 57 例 |
+| 已知 | 话题映射仅存插件内存，网关重启后首条回复可能仍按旧行为（用户下一条消息即重新记录），可接受 |
+| 版本 | `plugin.yaml: version 2.0.36` |
+| 验证 | 新增 `tests/test_v236_topic_thread_reply.py` 46 例（入站记录/同群双话题/淘汰、client 请求体、engine/oneshot/clarify 话题与非话题回归）；全量 898 passed，5 failed 均为既有基线失败 |
+
 ## v2.0.34（2026-11-10）
 
 > 审计方法：用户三症状（2026-11-10 日志包 logs-v33 + hermes-agent@8b50838 源码 + 插件 v2.0.33 代码三方互证，原始帧形状逐字节取证，hermes locales 模板直接核验）→ 按用户裁决收敛修复面（第一原则不注册钩子）→ 实施。

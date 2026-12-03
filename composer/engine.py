@@ -173,11 +173,16 @@ class FrameComposer:
         config: Any | None = None,
         clarify_suspend_sec: float | None = None,
         model_resolver: Callable[[str], str | None] | None = None,
+        thread_resolver: Callable[[str], str | None] | None = None,
     ) -> None:
         self._get_client = get_client          # () -> FeishuClient | None
         self._build_card = build_card          # build_streaming_card_v2(**kwargs)
         self._build_final_card = build_final_card
         self._config = config
+        # v2.0.36：锚点消息 → 所属话题（omt_）解析器，adapter 注入（入站记录）。
+        # 话题模式群里建卡 reply 需 reply_in_thread=True、直发兜底投话题，
+        # 否则每张卡在群里另起新话题。不注入 = 旧行为（普通群/私聊/测试）。
+        self._thread_resolver = thread_resolver
         # v2.0.31：页脚 model 字段的会话级解析器（chat_id → 实际模型名）。
         # adapter 注入——/model 会话切换在 config.yaml 单一事实源之外
         # （_resolve_gateway_model 只读 config），不注入则页脚退回 config 值。
@@ -460,15 +465,24 @@ class FrameComposer:
         # 本引擎 _create_card 只看 reply_to 槽位。入口统一回退，建卡时才能以引用发表。
         if not (reply_to or "").strip() and isinstance(metadata, dict):
             reply_to = str(metadata.get("reply_to_message_id") or "").strip() or None
+        # v2.0.36：metadata 显式话题（仅 omt_）透传建卡——无锚首帧也投进话题；
+        # 锚点所属话题已知时 _create_card 以锚为准（优先级：锚话题 > metadata）。
+        meta_thread: str | None = None
+        if isinstance(metadata, dict):
+            meta_thread = str(metadata.get("thread_id") or "").strip() or None
+            if meta_thread and not meta_thread.startswith("omt_"):
+                meta_thread = None
         # v2.0.11 P0：同 chat 帧串行化——建卡/定稿的挂起窗口内，后续帧在锁上
         # 排队而非并发进建卡分支；锁内 active_state 复查即双重检查。
         async with self._chat_lock(chat_id):
             self._gc()
             try:
                 if cls.channel == CH_STREAM:
-                    return await self._on_stream(chat_id, content, reply_to=reply_to)
+                    return await self._on_stream(
+                        chat_id, content, reply_to=reply_to, thread_id=meta_thread)
                 if cls.channel == CH_PROGRESS:
-                    return await self._on_progress(chat_id, cls, reply_to=reply_to)
+                    return await self._on_progress(
+                        chat_id, cls, reply_to=reply_to, thread_id=meta_thread)
                 if cls.channel == CH_INTERIM:
                     return await self._on_interim(chat_id, content, cls)
                 if cls.channel == CH_FINAL:
@@ -863,16 +877,32 @@ class FrameComposer:
         # （思考增长/pending→preview 取代）→ 0.2s 尾沿合并单发。
         await self._queue_panel_flush(st, urgent=len(merged) > len(old_lines))
 
-    async def _on_stream(self, chat_id: str, content: str, *, reply_to: str | None = None) -> SendResult | None:
+    async def _on_stream(
+        self, chat_id: str, content: str, *, reply_to: str | None = None, thread_id: str | None = None,
+    ) -> SendResult | None:
         st = self.active_state(chat_id)
         if st is None:
-            return await self._create_card(chat_id, content, reply_to=reply_to)
+            return await self._create_card(chat_id, content, reply_to=reply_to, thread_id=thread_id)
         # 已有活跃卡片：hermes 分段发送 → 追加段落
         st.answer_text = (st.answer_text + "\n\n" + content).strip()
         await self._stream_answer(st)
         return SendResult(success=True, message_id=st.card_message_id)
 
-    async def _create_card(self, chat_id: str, content: str, *, reply_to: str | None = None) -> SendResult | None:
+    def _topic_for_anchor(self, anchor: str) -> str | None:
+        """v2.0.36：锚点 om_ 消息所属话题（omt_）；无解析器/未知/解析失败 → None."""
+        resolver = getattr(self, "_thread_resolver", None)
+        if resolver is None or not anchor.startswith("om_"):
+            return None
+        try:
+            topic = str(resolver(anchor) or "").strip()
+        except Exception:  # noqa: BLE001 — 话题解析失败按无话题处理（旧行为）
+            _logger.debug("composer: thread resolve failed (anchor=%s)", anchor[:20], exc_info=True)
+            return None
+        return topic if topic.startswith("omt_") else None
+
+    async def _create_card(
+        self, chat_id: str, content: str, *, reply_to: str | None = None, thread_id: str | None = None,
+    ) -> SendResult | None:
         client = self._get_client()
         if client is None:
             return None
@@ -913,9 +943,19 @@ class FrameComposer:
         # 直发——内容永不丢红线。流式更新按 card_id 走，与消息发送方式无关。
         anchor = (reply_to or "").strip()
         message_id: str | None = None
+        # v2.0.36：话题模式群——锚点所属话题已知时 reply 带 reply_in_thread、
+        # 直发兜底投话题（按锚点消息解析，同群多话题并发不串）；未知 = 旧调用逐字不变。
+        # 锚点话题未知时回退 metadata 显式 omt_ 话题（handle_send 透传；无锚首帧直投话题）。
+        topic = self._topic_for_anchor(anchor)
+        if not topic:
+            explicit = (thread_id or "").strip()
+            topic = explicit if explicit.startswith("omt_") else None
         if anchor.startswith("om_"):
             try:
-                message_id = await client.reply_card_by_id(anchor, card_id)
+                if topic:
+                    message_id = await client.reply_card_by_id(anchor, card_id, reply_in_thread=True)
+                else:
+                    message_id = await client.reply_card_by_id(anchor, card_id)
             except Exception:
                 _logger.warning(
                     "composer: reply card failed (anchor=%s) — fallback to direct send",
@@ -923,7 +963,10 @@ class FrameComposer:
                 )
                 message_id = None
         if not message_id:
-            message_id = await client.send_card_by_id_to_chat(chat_id, card_id)
+            if topic:
+                message_id = await client.send_card_by_id_to_chat(chat_id, card_id, thread_id=topic)
+            else:
+                message_id = await client.send_card_by_id_to_chat(chat_id, card_id)
         # 复用占位/上一 turn 状态对象（保留注册表连续性），升级为活跃卡片。
         # 注意必须重置终态旗标：同 chat 连续 turn 时 prev 可能是上一 turn 的
         # finalized 状态，不重置会导致第 2 turn active_state 恒 None（重复建卡）。
@@ -1074,7 +1117,9 @@ class FrameComposer:
         # OPT-4：上传成功即记录基线（finalize 比对 state.answer_text 等值跳过）。
         st.last_streamed_answer = st.answer_text
 
-    async def _on_progress(self, chat_id: str, cls: ClassifyResult, *, reply_to: str | None = None) -> SendResult | None:
+    async def _on_progress(
+        self, chat_id: str, cls: ClassifyResult, *, reply_to: str | None = None, thread_id: str | None = None,
+    ) -> SendResult | None:
         st = self.active_state(chat_id)
         raw = (cls.raw_content or "").strip()
         if st is None:
@@ -1093,7 +1138,7 @@ class FrameComposer:
             # 留空待流式。仍不回传 message_id：防网关把返回 id 当作进度气泡
             # anchor 反复 edit（v2.0.1 事故预防）。
             try:
-                await self._create_card(chat_id, "", reply_to=reply_to)
+                await self._create_card(chat_id, "", reply_to=reply_to, thread_id=thread_id)
             except Exception:  # 建卡失败维持暂存语义（TTL 兜底），不阻断
                 _logger.debug(
                     "composer: early card creation failed — staged pending only chat=%s",
