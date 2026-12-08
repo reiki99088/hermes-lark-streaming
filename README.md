@@ -9,7 +9,7 @@
 [![python](https://img.shields.io/badge/python-%3E%3D3.11%2C%3C3.15-informational)](#环境与路径)
 [![license](https://img.shields.io/badge/license-MIT-yellow)](#license)
 
-**v2.0.36 · 2026-11-19**
+**v2.1.0 · 2026-12-09**
 
 *回答流式入卡 · 工具与思考进入状态面板 · 澄清同卡续流 · 全程零 monkey-patch*
 
@@ -25,7 +25,7 @@
 
 它与 Hermes 内置 `feishu` 的关系是「**内置适配器 + 出站卡片封装层**」：
 
-- 继承内置 `FeishuAdapter` 的连接、入站、媒体、threads、群门控、配对与 cron 等能力。
+- 继承内置 `FeishuAdapter` 的连接、入站、媒体、threads、群门控、配对与 cron 等能力（Hermes ≥0.23.6 起该类由官方 `feishu` 插件提供）。
 - 通过官方 `ctx.register_platform(...)` 注册独立平台，不修改 Hermes 源码，不替换或包装核心函数，**零 monkey-patch、零注册钩子**。
 - 只重组出站消息：回答进入 CardKit 流式卡片，工具/思考进入状态面板，回合外投递进入一次性静态卡。
 - `register()` 只做依赖检查与平台注册，**不自动写入或迁移 `config.yaml` / `.env`**。
@@ -45,7 +45,8 @@
 
 ## 环境与路径
 
-- Hermes Agent：**`>=0.23`**。
+- Hermes Agent：**`>=0.23`**（已适配 **1.0.0**）。
+- **Hermes ≥0.23.6（含 1.0.0）**：飞书已移出 Hermes 核心，改为官方 `feishu` 插件。本插件的基类改从官方插件取得（`plugin.yaml` 声明 `requires_plugins: [feishu]`，加载器先加载官方插件），因此**必须安装并启用官方 `feishu` 插件**，同时保持 `platforms.feishu.enabled: false`，只让 `feishu-streaming` 连接。Hermes ≤0.23.5 仍使用核心自带的飞书适配器，无需额外操作。
 - Python 元数据范围：**`>=3.11,<3.15`**；实际运行时使用 Hermes 管理的 Python。
 - 飞书/Lark 自建应用：启用机器人能力，配置 CardKit 与消息权限，并将机器人加入授权测试会话。
 - 安装、升级、依赖解析都走 Hermes 官方插件命令；不需要手工克隆或逐环境执行 `pip`。
@@ -84,6 +85,16 @@ hermes plugins install https://gitee.com/Aowen-Nowor/hermes-lark-streaming.git -
 ```
 
 该命令从真实 Gitee 仓库安装，解析 `plugin.yaml` 声明的依赖并启用 `feishu-streaming-platform`。默认跟踪仓库主分支 `github_sync`；不要把旧的 `master` 或开发分支当作主分支。
+
+**Hermes ≥0.23.6（含 1.0.0）还需官方 `feishu` 插件**（本插件继承它的 `FeishuAdapter`）：
+
+```bash
+hermes plugins install feishu     # 已安装则跳过
+hermes plugins enable feishu
+hermes plugins show feishu        # 确认 enabled
+```
+
+升级到 1.0.0 时 Hermes 的 left-core 迁移**只在“内置飞书仍在使用”时**自动安装官方插件；若你早已按下文把 `platforms.feishu.enabled` 设为 `false`，迁移可能判定为未使用而跳过，需手动执行上面的命令。官方插件缺失时 `feishu-streaming` 注册会直接报错并给出同样的指引。官方插件只是提供基类，**不要**把 `platforms.feishu` 打开。
 
 ### 3. 选择流式平台并开启流式输出
 
@@ -338,6 +349,7 @@ python -m pytest tests/e2e -q
 
 | 症状 | 优先检查与处理 |
 |---|---|
+| 升级 Hermes ≥0.23.6 / 1.0.0 后 `feishu-streaming` 注册失败，报 `official 'feishu' plugin is not loaded` 或 `Feishu base adapter (FeishuAdapter) unavailable` | 飞书已移出核心：`hermes plugins install feishu` → `hermes plugins enable feishu`，保持 `platforms.feishu.enabled: false`，在网关外部重启。启动日志若出现“official 'feishu' plugin is active and platforms.feishu is (or will be) enabled”告警，说明内置平台会被同一凭证启用，按提示关闭 |
 | `config validation failed` / `No adapter available` | 用 `hermes config env-path` 确认凭证落在**当前 profile**；检查两个必需变量、插件 enabled、平台 enabled，再重启。注册不会替你写配置 |
 | 卡片与原生文本双回复 | 检查 `platforms.feishu.enabled=false` 与 `feishu-streaming=true`。共享 `.env` 可触发两个平台 env-enable，显式关闭内置平台不可省略 |
 | 插件已启用但依赖/API 缺失 | 运行 `hermes plugins doctor feishu-streaming-platform --ci`；需要用同一 Gitee URL 的官方安装流程修复依赖，不要向每个 generation 手工 pip |

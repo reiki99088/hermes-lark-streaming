@@ -1,7 +1,7 @@
 name: feishu-streaming-platform
 label: Feishu / Lark (Streaming Cards)
 kind: platform
-version: "2.0.36"
+version: "2.1.0"
 # v2.0.18：声明 Python 依赖（PEP 508）——hermes v0.22.x PM 契约收紧（"conflicts
 # are refused, updates disable a plugin that no longer fits"），声明后由 PM 随
 # 核心环境统一解析（v2.0.13 部署事故——PM 环境漂移缺 yaml——的机制化收尾）。
@@ -22,8 +22,17 @@ description: >
   comments, meeting invites) and adds the card layer on top. Enable by
   switching the platform name from `feishu` to `feishu-streaming` in the
   gateway config; switch back anytime to restore native behavior.
+  Hermes >= 0.23.6 moved Feishu out of core: install and enable the official
+  `feishu` plugin (`hermes plugins install feishu`) and keep
+  `platforms.feishu.enabled: false` so only feishu-streaming connects.
 author: Aowen-Nowor
 requires_hermes: ">=0.23"
+# v2.1.0：Hermes >=0.23.6 起飞书基类来自官方 `feishu` 插件（hermes_plugins.feishu）。
+# requires_plugins 只决定加载顺序（官方插件先 import + register()，本插件导入期即可
+# 绑定真实基类），缺失仅警告、不阻止加载；运行时由 register() 经 ctx.has_plugin 自检。
+# 刻意不写 version_range：避免旧 Hermes（<=0.23.5，核心自带飞书、无需官方插件）误判。
+requires_plugins:
+  - id: feishu
 provides_tools: []
 provides_hooks: []
 requires_env:

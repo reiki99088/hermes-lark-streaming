@@ -217,9 +217,9 @@ async def send_clarify_card(
             _clarify_card_msg_ids[clarify_id] = str(card_msg_id)
 
     try:
-        from tools.clarify_gateway import mark_awaiting_text
+        from ..compat import clarify_gateway_module  # v2.1.0：approval 优先、tools 回退
 
-        mark_awaiting_text(clarify_id)
+        clarify_gateway_module().mark_awaiting_text(clarify_id)
     except Exception as e:  # noqa: BLE001 — best-effort：失败由卡片回调兜底
         _logger.debug("clarify: mark_awaiting_text failed (%s) — card callback will resolve", e)
 
@@ -251,7 +251,9 @@ def _authorized(adapter: Any, data: Any) -> bool:
 
 def _resolve_async(adapter: Any, clarify_id: str, value: str, client_getter: Callable[[], Any]) -> None:
     """把 resolve_gateway_clarify 调度到适配器事件循环（回调可能在 SDK 线程）。"""
-    from tools.clarify_gateway import resolve_gateway_clarify
+    from ..compat import clarify_gateway_module  # v2.1.0：approval 优先、tools 回退
+
+    resolve_gateway_clarify = clarify_gateway_module().resolve_gateway_clarify
 
     loop = getattr(adapter, "_loop", None)
 

@@ -7,7 +7,11 @@
 
 五步探测（每步产出可读明细，任何一步失败都给出失配点后立即定性）：
 
-  S1  hermes 源码导入    PYTHONPATH 前置新版源码，import 内置飞书适配器
+  S1  hermes 源码导入    PYTHONPATH 前置新版源码，import 飞书基类适配器：
+                         Hermes ≥0.23.6 飞书已移出核心——传 --feishu-plugin-dir
+                         时按 1.0.0 加载器方式把官方插件加载为 hermes_plugins.feishu
+                         并登记其平台（优先）；否则 import 旧内置
+                         plugins.platforms.feishu.adapter（兜底）
                          （失败 = 依赖/结构级失配，明细含 ImportError 链）
   S2  插件绑定           import 插件 adapter，验证 _builtin 已绑定真基类
                          （未绑定 = 继承面断裂，插件将 fail-fast 拒启）
@@ -115,6 +119,60 @@ def _register_plugin_package() -> None:
     spec.loader.exec_module(module)
 
 
+def _load_official_feishu(plugin_dir: Path):
+    """v2.1.0：按 1.0.0 ``_load_directory_module`` 方式加载官方飞书插件为 ``hermes_plugins.feishu``.
+
+    并像 ``PluginContext.register_platform`` 一样把官方 PlatformEntry 登记进真实
+    ``platform_registry``（官方 ``FeishuAdapter.__init__`` 要解析 ``Platform("feishu")``
+    动态成员，未登记则 S3 实例化失败）。只读：不连飞书、不写配置。
+    """
+    import types
+
+    if "hermes_plugins" not in sys.modules:
+        ns_pkg = types.ModuleType("hermes_plugins")
+        ns_pkg.__path__ = []  # type: ignore[attr-defined]
+        ns_pkg.__package__ = "hermes_plugins"
+        sys.modules["hermes_plugins"] = ns_pkg
+    name = "hermes_plugins.feishu"
+    if name not in sys.modules:
+        init_file = plugin_dir / "__init__.py"
+        spec = importlib.util.spec_from_file_location(
+            name, str(init_file), submodule_search_locations=[str(plugin_dir)])
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot create module spec for {init_file}")
+        module = importlib.util.module_from_spec(spec)
+        module.__package__ = name
+        module.__path__ = [str(plugin_dir)]
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    register_mod = importlib.import_module(name + ".register")
+    from gateway.platform_registry import PlatformEntry, platform_registry
+
+    kwargs = dict(register_mod.platform_kwargs())
+    kwargs.setdefault("plugin_name", "feishu")
+    platform_registry.register(PlatformEntry(source="plugin", **kwargs))
+    return importlib.import_module(name + ".adapter")
+
+
+def _import_feishu_base(plugin_dir: str | None):
+    """飞书基类模块：官方插件（--feishu-plugin-dir）优先，旧内置路径兜底."""
+    errors: list[str] = []
+    if plugin_dir:
+        try:
+            return _load_official_feishu(Path(plugin_dir).resolve())
+        except Exception as exc:  # noqa: BLE001 — 记录后尝试旧内置路径
+            errors.append(f"official feishu plugin ({plugin_dir}): {type(exc).__name__}: {exc}")
+    try:
+        return importlib.import_module("plugins.platforms.feishu.adapter")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"plugins.platforms.feishu.adapter: {type(exc).__name__}: {exc}")
+    raise ImportError(
+        "no Feishu base adapter — Hermes >=0.23.6 needs the official feishu plugin "
+        "(pass --feishu-plugin-dir <hermes-official-plugins>/feishu). Tried:\n  "
+        + "\n  ".join(errors)
+    )
+
+
 def _step(name: str) -> None:
     print(f"\n=== {name} ===")
 
@@ -122,6 +180,10 @@ def _step(name: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hermes-dir", required=True, help="hermes-agent 源码目录（新版 checkout）")
+    parser.add_argument(
+        "--feishu-plugin-dir",
+        help="官方 feishu 插件目录（hermes-official-plugins/feishu；Hermes ≥0.23.6 必需）",
+    )
     parser.add_argument("--skip-tests", action="store_true", help="跳过 S5 回归测试（调试用）")
     parser.add_argument("--json", dest="json_path", help="结论 JSON 落盘路径（工作流读取）")
     args = parser.parse_args()
@@ -152,10 +214,10 @@ def main() -> int:
     if hermes_path not in sys.path:
         sys.path.insert(0, hermes_path)
     try:
-        importlib.import_module("plugins.platforms.feishu.adapter")
+        base_mod = _import_feishu_base(args.feishu_plugin_dir)
         report["hermes_version"] = _hermes_version()
         _record("S1 hermes 源码导入", True,
-                f"plugins.platforms.feishu.adapter OK（hermes {report['hermes_version']}）")
+                f"{base_mod.__name__} OK（hermes {report['hermes_version']}）")
     except Exception as exc:  # noqa: BLE001 — 失配即结论
         detail = f"{type(exc).__name__}: {exc}\n" + traceback.format_exc(limit=3)
         _record("S1 hermes 源码导入", False, detail)

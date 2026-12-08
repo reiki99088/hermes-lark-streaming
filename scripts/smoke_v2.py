@@ -4,6 +4,8 @@
     python3 scripts/smoke_v2.py                 # Level 1（无外部依赖）
     python3 scripts/smoke_v2.py --with-sdk      # Level 2（需 lark-oapi）
     python3 scripts/smoke_v2.py --with-hermes [HERMES_ROOT]   # Level 3（需 hermes 源码树）
+    python3 scripts/smoke_v2.py --with-hermes HERMES_ROOT --feishu-plugin-dir DIR
+        # Level 3 on Hermes ≥0.23.6：先按 1.0.0 加载器方式加载官方 feishu 插件
 
 Level 3 会把 hermes 源码树加入 sys.path，真实执行：
     - 内置 FeishuAdapter 导入
@@ -119,10 +121,36 @@ def level2() -> None:
     check("FeishuClientConfig", cfg.base_url.endswith("/open-apis"))
 
 
-def level3(hermes_root: str) -> None:
+def _preload_official_feishu(plugin_dir: str) -> None:
+    """v2.1.0：Hermes ≥0.23.6 飞书移出核心——按 1.0.0 ``_load_directory_module`` 方式把
+    官方插件加载为 ``hermes_plugins.feishu``（插件基类解析从 sys.modules 复用它）。"""
+    import importlib.util
+    import types
+
+    if "hermes_plugins.feishu" in sys.modules:
+        return
+    if "hermes_plugins" not in sys.modules:
+        ns_pkg = types.ModuleType("hermes_plugins")
+        ns_pkg.__path__ = []  # type: ignore[attr-defined]
+        ns_pkg.__package__ = "hermes_plugins"
+        sys.modules["hermes_plugins"] = ns_pkg
+    root = Path(plugin_dir).resolve()
+    spec = importlib.util.spec_from_file_location(
+        "hermes_plugins.feishu", root / "__init__.py", submodule_search_locations=[str(root)],
+    )
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = "hermes_plugins.feishu"
+    module.__path__ = [str(root)]  # type: ignore[attr-defined]
+    sys.modules["hermes_plugins.feishu"] = module
+    spec.loader.exec_module(module)
+
+
+def level3(hermes_root: str, feishu_plugin_dir: str | None = None) -> None:
     print("== Level 3: 真实 hermes 导入链 / 继承面 / 注册协议 ==")
     sys.path.insert(0, str(hermes_root))
     sys.path.insert(0, str(REPO_ROOT.parent))
+    if feishu_plugin_dir:
+        _preload_official_feishu(feishu_plugin_dir)
     _install_package_alias()
     import hermes_lark_streaming as pkg
     import yaml
@@ -180,7 +208,8 @@ def level3(hermes_root: str) -> None:
     check("重写点存在（send/edit/send_clarify）",
           all(hasattr(A.FeishuStreamingAdapter, n) for n in ("send", "edit_message", "send_clarify")))
     # 零补丁验证：内置适配器的 send 未被替换（V2 走子类重写，不动内置类）
-    import plugins.platforms.feishu.adapter as _builtin_mod  # type: ignore
+    # v2.1.0：基类模块经插件同一解析函数取得（官方 feishu 插件优先、旧内置路径兜底）
+    _builtin_mod = A._get_builtin()
 
     check("内置 send 未被 patch",
           _builtin_mod.FeishuAdapter.send.__module__ != "hermes_lark_streaming.plugin.adapter")
@@ -192,6 +221,10 @@ def main() -> int:
     ap.add_argument(
         "--with-hermes", nargs="?", const=None, default=None,
         help="Hermes 源码目录；指定该开关时必须同时提供目录，不使用作者机默认路径。",
+    )
+    ap.add_argument(
+        "--feishu-plugin-dir", default=None,
+        help="官方 feishu 插件目录（Hermes ≥0.23.6 的 Level 3 必需）",
     )
     args = ap.parse_args()
     if "--with-hermes" in sys.argv and args.with_hermes is None:
@@ -205,7 +238,7 @@ def main() -> int:
             check("Level 2 执行", False, repr(exc))
     if args.with_hermes:
         try:
-            level3(args.with_hermes)
+            level3(args.with_hermes, args.feishu_plugin_dir)
         except Exception as exc:  # noqa: BLE001 — 冒烟顶层兜底
             check("Level 3 执行", False, repr(exc))
 

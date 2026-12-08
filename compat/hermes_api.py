@@ -30,6 +30,22 @@ def env_cred_class() -> type[Any]:
     return EnvCred
 
 
+def clarify_gateway_module() -> Any:
+    """Return Hermes' clarify gateway module.
+
+    Hermes 1.0.0 moved it to ``approval.clarify_gateway`` (``tools/clarify_gateway.py``
+    is a generated forwarding shim); Hermes <=0.23.x only has ``tools.clarify_gateway``.
+    Prefer the new path, fall back to the old one. Import errors from the fallback
+    propagate unchanged so callers keep their original failure handling.
+    """
+    import importlib
+
+    try:
+        return importlib.import_module("approval.clarify_gateway")
+    except ImportError:
+        return importlib.import_module("tools.clarify_gateway")
+
+
 def safe_schedule_threadsafe(
     coroutine: Any,
     loop: Any,

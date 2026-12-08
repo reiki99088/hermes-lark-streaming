@@ -13,35 +13,130 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import os
+import re
+import sys
 import time
 import asyncio
 from typing import Any
 
 _logger = logging.getLogger("hermes_lark_streaming")
 
-# ── 内置适配器导入（多候选路径，跨版本防御）────────────────────────────────
+# ── 飞书基类适配器导入（官方插件优先，旧内置兜底）──────────────────────────
+# v2.1.0（Hermes 1.0.0 适配）：Hermes 自 v0.23.6 起把飞书移出核心，改为官方
+# ``feishu`` 插件。1.0.0 加载器（hermes_cli/plugins_loader.py
+# ``_directory_module_name`` / ``_load_directory_module``）把目录插件导入为
+# ``hermes_plugins.<slug>``：首个 profile 为裸名 ``hermes_plugins.feishu``，其他
+# profile 带 ``__home_<sha256(scope_key)[:12]>`` 后缀。依赖顺序（plugin.yaml
+# ``requires_plugins``，hermes_cli/plugins_manifest.py ``resolve_plugin_load_order``）
+# 保证官方插件先 import + register()，因此这里只从 ``sys.modules`` 复用**已加载**
+# 的官方包——绝不 spec_from_file_location 二次加载（会产生第二份 FeishuAdapter
+# 类身份与第二份 lark WS 隔离状态）。
+_OFFICIAL_PLUGIN_ID = "feishu"
+_OFFICIAL_PKG_BARE = "hermes_plugins.feishu"
+_OFFICIAL_PKG_RE = re.compile(r"^hermes_plugins\.feishu(?:__home_[0-9a-f]+)?$")
+
+# 旧内置路径（Hermes ≤0.23.5 核心自带飞书；多候选路径，跨版本防御）
 _BUILTIN_CANDIDATES = (
     "plugins.platforms.feishu.adapter",
     "hermes.plugins.platforms.feishu.adapter",
     "hermes_plugins.platforms.feishu.adapter",
 )
 
+# 基类缺失时的统一指引（register() / 导入错误 / 文档同口径）
+_INSTALL_GUIDE = (
+    "Hermes ≥0.23.6 需要安装并启用官方 `feishu` 插件（`hermes plugins install feishu` / "
+    "`hermes plugins enable feishu`），并保持 `platforms.feishu.enabled: false` 以免与 "
+    "feishu-streaming 重复连接。"
+)
 
-def _import_builtin() -> Any:
+
+def _current_scope_digest() -> str | None:
+    """当前 profile 的模块名后缀摘要（与 1.0.0 ``_directory_module_name`` 同算法）。
+
+    1.0.0：``scope_key = hermes_home_key(home)``（hermes_cli/plugins.py PluginManager.__init__），
+    后缀 = ``sha256(scope_key)[:12]``。加载期 ``_plugin_home_scope`` 已把当前 home 绑为
+    上下文，``hermes_home_key()`` 即返回本 profile 的键。无法判断时返回 None。
+    """
+    try:
+        import hashlib
+
+        from hermes_constants import hermes_home_key
+
+        return hashlib.sha256(str(hermes_home_key()).encode("utf-8")).hexdigest()[:12]
+    except Exception:  # noqa: BLE001 — 无 hermes / 旧版：退化为裸名优先
+        return None
+
+
+def _select_official_package(names: list[str]) -> tuple[str, str] | None:
+    """多个官方包候选时的选择规则：当前 profile 后缀 → 裸名 → 字母序。"""
+    if not names:
+        return None
+    ordered = sorted(names)
+    digest = _current_scope_digest()
+    if digest:
+        own = f"{_OFFICIAL_PKG_BARE}__home_{digest}"
+        if own in ordered:
+            return own, "current profile"
+    if _OFFICIAL_PKG_BARE in ordered:
+        return _OFFICIAL_PKG_BARE, "bare name"
+    return ordered[0], "alphabetical"
+
+
+def _official_package_names() -> list[str]:
+    """``sys.modules`` 中已加载的官方飞书插件包名（只认包本身，不含子模块）。"""
+    return sorted(
+        name for name, mod in list(sys.modules.items())
+        if mod is not None and _OFFICIAL_PKG_RE.match(name)
+    )
+
+
+def _import_legacy_builtin(errors: list[str] | None = None) -> Any:
+    """旧内置飞书适配器（Hermes ≤0.23.5）；全部失败抛 ImportError。"""
     import importlib
 
-    errors: list[str] = []
+    errors = [] if errors is None else errors
     for path in _BUILTIN_CANDIDATES:
         try:
             return importlib.import_module(path)
         except Exception as exc:  # noqa: BLE001 — 记录并尝试下一个候选
             errors.append(f"{path}: {exc}")
     raise ImportError(
-        "feishu-streaming: cannot import hermes built-in FeishuAdapter. "
+        "feishu-streaming: cannot import Feishu base adapter. "
         "Tried:\n  " + "\n  ".join(errors)
     )
+
+
+def _import_builtin() -> Any:
+    """解析飞书基类所在模块：a) 已加载的官方 ``feishu`` 插件；b) 旧内置路径。"""
+    import importlib
+
+    errors: list[str] = []
+    names = _official_package_names()
+    picked = _select_official_package(names)
+    if picked is not None:
+        pkg, reason = picked
+        try:
+            module = importlib.import_module(pkg + ".adapter")
+            if getattr(module, "FeishuAdapter", None) is None:
+                raise ImportError(f"{pkg}.adapter has no FeishuAdapter")
+            _logger.info(
+                "feishu-streaming: base adapter from official plugin %s.adapter (%s; candidates=%s)",
+                pkg, reason, names,
+            )
+            return module
+        except Exception as exc:  # noqa: BLE001 — 官方包异常时回退旧内置路径
+            errors.append(f"{pkg}.adapter: {exc}")
+    else:
+        errors.append(
+            f"{_OFFICIAL_PKG_BARE}[__home_*]: official '{_OFFICIAL_PLUGIN_ID}' plugin not loaded"
+        )
+    try:
+        return _import_legacy_builtin(errors)
+    except ImportError as exc:
+        raise ImportError(f"{exc}\n{_INSTALL_GUIDE}") from None
 
 
 # 导入期即尝试绑定真实基类（v2.0.0 生产修复）：hermes 进程内（网关/CLI/插件
@@ -53,6 +148,12 @@ def _import_builtin() -> Any:
 # 函数对象（``__class__`` cell 指向旧类）→ 首次实例化 super() 身份错乱；
 # ``__bases__`` 原地赋值在 CPython 3.12+ 直接 TypeError（deallocator 差异）。
 # 两条路都不通，唯一稳妥做法就是导入期绑定。
+#
+# v2.1.0（Hermes 1.0.0）：基类来自官方 ``feishu`` 插件；requires_plugins 保证它先于
+# 本插件 import + register()，导入期绑定仍是主路径。万一导入期官方包尚未加载
+# （加载顺序被打乱等边缘场景），register() 时的重建改为“克隆方法函数并把
+# ``__class__`` cell 指向新类”（见 _rebuild_class_with_real_base），零参 super()
+# 身份正确，不再 fail-fast。
 _builtin: Any = None
 _BUILTIN_IMPORT_ERROR: Exception | None = None
 
@@ -882,9 +983,11 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         # cases the built-in path cannot express: multi-select and free text.
         entry = None
         try:
-            from tools.clarify_gateway import get_pending
+            # v2.1.0：1.0.0 迁到 approval.clarify_gateway（tools.clarify_gateway 为转发 shim），
+            # 兼容层优先新路径、回退旧路径。
+            from ..compat import clarify_gateway_module
 
-            entry = get_pending(clarify_id)
+            entry = clarify_gateway_module().get_pending(clarify_id)
         except Exception:
             _logger.debug("feishu-streaming: clarify entry lookup skipped", exc_info=True)
         if entry is not None and ((entry.multi_select and choices) or not choices):
@@ -929,9 +1032,17 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         state = self._clarify_state.get(clarify_id)
         if not state:
             return self._card_response()
-        checked = self._validate_card_action(
-            event=event, state=state, label="clarify", ident=clarify_id,
-        )
+        # v2.1.0：0.23.5 / 1.0.0 官方插件均已无实例方法 ``_validate_card_action``——校验
+        # 搬到模块函数 ``cards.validate_card_action(adapter, *, event, state, label, ident)``
+        # （hermes-official-plugins feishu/cards/authz.py:62，adapter.py:95 再导出到门面模块）。
+        # 有旧方法（≤0.23.2）就用方法，否则走门面模块的同名函数，返回值同为 5 元组/None。
+        validate = getattr(self, "_validate_card_action", None)
+        if callable(validate):
+            checked = validate(event=event, state=state, label="clarify", ident=clarify_id)
+        else:
+            checked = _builtin_attr("validate_card_action")(
+                self, event=event, state=state, label="clarify", ident=clarify_id,
+            )
         if checked is None:
             return self._card_response()
         open_id, _chat_id, user_name, user_id, _union_id = checked
@@ -939,13 +1050,14 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
 
         if requester := clarify_refusal(clarify_id, user_id or open_id, extra=self.config.extra):
             return self._card_toast(refusal_text(requester))
-        from tools import clarify_gateway
+        from ..compat import clarify_gateway_module
         from ..plugin.clarify_form import (
             build_settled_form_card,
             extract_form_answer,
             extract_form_value,
         )
 
+        clarify_gateway = clarify_gateway_module()
         entry = clarify_gateway.get_pending(clarify_id)
         if entry is None or entry.session_key != state.get("session_key"):
             self._clarify_state.pop(clarify_id, None)
@@ -965,8 +1077,6 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         shown = answer
         if form_kind == "multi":
             try:
-                import json
-
                 shown = "、".join(json.loads(answer))
             except Exception:
                 pass
@@ -976,13 +1086,23 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         ))
 
     async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
-        """Retire form cards with a 2.0 settled card (200830: 2.0 cannot become 1.0)."""
+        """Retire form cards with a 2.0 settled card (200830: 2.0 cannot become 1.0).
+
+        v2.1.0 修复：先只读判断 ``form_kind``——单选按钮卡（非 multi/text）原样交给
+        ``super().retire_clarify_card``，状态保持完整（基类自己 pop 后才能 patch 成结算卡；
+        旧实现先 pop 再委托，基类拿到空状态直接 return，单选卡超时永不收口）。只有表单卡
+        才由本插件 pop 并 patch（pop 与判断之间无 await，与基类“首个 await 前 pop”同语义）。
+        """
+        peek = self._clarify_state.get(clarify_id)
+        if not peek or peek.get("form_kind") not in {"multi", "text"}:
+            return await super().retire_clarify_card(clarify_id, notice)
         state = self._clarify_state.pop(clarify_id, None)
         if not state or not state.get("message_id") or not getattr(self, "_client", None):
             return
-        if state.get("form_kind") not in {"multi", "text"}:
-            return await super().retire_clarify_card(clarify_id, notice)
-        from plugins.platforms.feishu import adapter as facade
+        # v2.1.0：门面模块复用基类解析（官方插件 hermes_plugins.feishu[__home_*].adapter
+        # 优先、旧内置 plugins.platforms.feishu.adapter 兜底）；官方插件自身同款用法见
+        # hermes-official-plugins feishu/adapter_choice_cards.py:146-150。
+        facade = _get_builtin()
         from ..plugin.clarify_form import build_settled_form_card
 
         card = build_settled_form_card(str(state.get("question") or ""), notice, "grey")
@@ -1178,25 +1298,78 @@ def _rebuild_class_with_real_base() -> Any:
     hermes 进程内直接把 ``_FeishuAdapter`` 绑到真实基类，本函数检测到
     ``__bases__[0]`` 不是占位类时直接原样返回（no-op，身份零变化）。
 
-    兜底路径仅覆盖"导入时 hermes 不可用、register() 时可用"的边缘场景，
-    用 ``type()`` 重建（注册可用）。注意：重建借用的方法函数 ``__class__``
-    cell 仍指向旧类，该路径下的实例化会 fail-fast——这正是导入期绑定成为
-    主路径的原因。任何路径下 register() 都不会静默产出坏适配器。
+    兜底路径仅覆盖"导入时基类不可用、register() 时可用"的边缘场景（Hermes 1.0.0
+    下即“本模块导入时官方 feishu 插件尚未加载”），用 ``type()`` 重建。
+    v2.1.0：重建不再借用旧类的方法函数对象——凡闭包含 ``__class__`` cell 的方法
+    都克隆一份，cell 换成指向新类的新 cell（staticmethod/classmethod/property
+    同样处理），零参 super() 在新类上身份正确；旧类对象保持原样不被改写。
     """
+    import types
+
     base = _get_builtin().FeishuAdapter
     cls = FeishuStreamingAdapter
     if cls.__bases__ and cls.__bases__[0] is _MissingBuiltin:
+        old = cls
+        new_cell = types.CellType()
         ns = {
-            k: v for k, v in vars(cls).items()
+            k: _retarget_class_cell(v, old, new_cell) for k, v in vars(old).items()
             if k not in ("__dict__", "__weakref__", "__module__", "__qualname__", "__doc__")
         }
         cls = type(
             "FeishuStreamingAdapter", (base,),
             {"__module__": __name__, "__qualname__": "FeishuStreamingAdapter",
-             "__doc__": FeishuStreamingAdapter.__doc__, **ns},
+             "__doc__": old.__doc__, **ns},
         )
+        new_cell.cell_contents = cls
         globals()["FeishuStreamingAdapter"] = cls
+        _logger.info(
+            "feishu-streaming: adapter class rebuilt on real base %s.%s at register()",
+            getattr(base, "__module__", "?"), getattr(base, "__qualname__", "?"),
+        )
     return cls
+
+
+def _retarget_class_cell(value: Any, old: type, new_cell: Any) -> Any:
+    """返回 ``value`` 的副本，其 ``__class__`` 自由变量改指 ``new_cell``；无需改动原样返回."""
+    import types
+
+    if isinstance(value, staticmethod):
+        return staticmethod(_retarget_class_cell(value.__func__, old, new_cell))
+    if isinstance(value, classmethod):
+        return classmethod(_retarget_class_cell(value.__func__, old, new_cell))
+    if isinstance(value, property):
+        return property(
+            *(_retarget_class_cell(f, old, new_cell) if f is not None else None
+              for f in (value.fget, value.fset, value.fdel)),
+            value.__doc__,
+        )
+    if not isinstance(value, types.FunctionType):
+        return value
+    code = value.__code__
+    if "__class__" not in code.co_freevars or not value.__closure__:
+        return value
+
+    def _is_old(cell: Any) -> bool:
+        try:
+            return cell.cell_contents is old
+        except ValueError:  # 空 cell
+            return False
+
+    closure = tuple(
+        new_cell if name == "__class__" and _is_old(cell) else cell
+        for name, cell in zip(code.co_freevars, value.__closure__)
+    )
+    clone = types.FunctionType(code, value.__globals__, value.__name__, value.__defaults__, closure)
+    clone.__kwdefaults__ = value.__kwdefaults__
+    clone.__qualname__ = value.__qualname__
+    clone.__doc__ = value.__doc__
+    clone.__module__ = value.__module__
+    clone.__dict__.update(value.__dict__)
+    try:
+        clone.__annotations__ = dict(value.__annotations__)
+    except Exception:  # noqa: BLE001 — 注解仅元数据，复制失败不影响调用
+        pass
+    return clone
 
 
 def _env_registration() -> tuple[tuple[Any, ...], tuple[str, str]]:
@@ -1296,13 +1469,28 @@ async def _standalone_send(
 
 def register(ctx: Any) -> None:
     """平台插件注册（hermes 官方协议）."""
+    # v2.1.0 运行时自检（Hermes ≥0.23.6）：requires_plugins 只影响加载顺序、缺失仅警告
+    # （hermes_cli/plugins_manifest.py resolve_plugin_load_order），故以 ctx.has_plugin
+    # （hermes_cli/plugins_context.py:59）探测官方 feishu 插件；旧 ctx 无该方法时跳过。
+    official_enabled = _ctx_has_official_plugin(ctx)
+    if official_enabled is False:
+        try:
+            _import_legacy_builtin()
+        except ImportError as exc:
+            raise RuntimeError(
+                "feishu-streaming: cannot register — official 'feishu' plugin is not loaded/enabled "
+                f"and no built-in Feishu adapter exists in this Hermes. {_INSTALL_GUIDE}\n"
+                f"Original error:\n{exc}"
+            ) from exc
     try:
         adapter_cls = _rebuild_class_with_real_base()
     except ImportError as exc:
         raise RuntimeError(
-            "feishu-streaming: cannot register — hermes built-in FeishuAdapter unavailable. "
-            f"Original error:\n{exc}"
+            "feishu-streaming: cannot register — Feishu base adapter (FeishuAdapter) unavailable. "
+            f"{_INSTALL_GUIDE}\nOriginal error:\n{exc}"
         ) from exc
+    if official_enabled or _base_is_official():
+        _warn_if_official_feishu_platform_enabled()
     _prewarm_config()
     # v2.0.9 P2-9 可观测性：网关默认日志级别 WARNING 会吞掉插件 INFO 生命周期
     # 日志（card created / finalized / sequence 自愈预警——生产排障的关键证据链，
@@ -1320,7 +1508,13 @@ def register(ctx: Any) -> None:
         is_connected=_builtin_attr("_is_connected"),
         validate_config=_builtin_attr("_is_connected"),
         required_env=["FEISHU_APP_ID", "FEISHU_APP_SECRET"],
-        install_hint="Run `hermes setup` to install Feishu support.",
+        # v2.1.0：1.0.0 官方插件的 check_feishu_requirements 只报告不安装（飞书依赖随
+        # `hermes plugins install feishu` 安装，official feishu/register.py:_INSTALL_HINT），
+        # 提示语同时覆盖新旧两代 Hermes。
+        install_hint=(
+            "Run `hermes setup` (Hermes ≤0.23.5) or `hermes plugins install feishu` "
+            "(Hermes ≥0.23.6) to install Feishu support."
+        ),
         setup_fn=_builtin_attr("interactive_setup"),
         apply_yaml_config_fn=_builtin_attr("_apply_yaml_config"),
         allowed_users_env="FEISHU_ALLOWED_USERS",
@@ -1347,6 +1541,67 @@ def register(ctx: Any) -> None:
         ),
     )
     _logger.info("feishu-streaming: platform registered (zero monkey-patch)")
+
+
+def _ctx_has_official_plugin(ctx: Any) -> bool | None:
+    """``ctx.has_plugin("feishu")``；ctx 无该方法或探测异常时返回 None（不判定）."""
+    has_plugin = getattr(ctx, "has_plugin", None)
+    if not callable(has_plugin):
+        return None
+    try:
+        return bool(has_plugin(_OFFICIAL_PLUGIN_ID))
+    except Exception:  # noqa: BLE001 — 探测失败不阻断注册
+        _logger.debug("feishu-streaming: ctx.has_plugin probe failed", exc_info=True)
+        return None
+
+
+def _base_is_official() -> bool:
+    """当前解析到的基类模块是否来自官方 feishu 插件（hermes_plugins.feishu[__home_*].adapter）."""
+    try:
+        name = str(getattr(_get_builtin(), "__name__", "") or "")
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(_OFFICIAL_PKG_RE.match(name.rpartition(".")[0]))
+
+
+def _official_feishu_platform_enabled() -> bool | None:
+    """只读判断 ``platforms.feishu`` 是否会被启用（官方插件与本平台重复连接风险）.
+
+    判定（镜像 1.0.0 gateway/config_env.py：显式 ``enabled: false`` 永远胜出；未声明时
+    官方插件凭 FEISHU_APP_ID/SECRET 的 env_enablement_fn 或 extra.app_id 自动启用）：
+    显式 enabled → 其布尔值；未声明 → extra.app_id 或两项 env 凭据齐全即视为启用。
+    读不到配置/任何异常 → None（不告警）。绝不写配置。
+    """
+    try:
+        import yaml
+
+        from ..config.reader import _get_hermes_config_path, _to_bool, get_scoped_secret
+
+        path = _get_hermes_config_path()
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}
+        platforms = raw.get("platforms") if isinstance(raw, dict) else None
+        block = platforms.get(_OFFICIAL_PLUGIN_ID) if isinstance(platforms, dict) else None
+        if isinstance(block, dict) and "enabled" in block:
+            return _to_bool(block.get("enabled"))
+        extra = block.get("extra") if isinstance(block, dict) else None
+        if isinstance(extra, dict) and str(extra.get("app_id") or "").strip():
+            return True
+        return bool(
+            get_scoped_secret("FEISHU_APP_ID", None) and get_scoped_secret("FEISHU_APP_SECRET", None)
+        )
+    except Exception:  # noqa: BLE001 — 告警装饰，失败不阻断注册
+        _logger.debug("feishu-streaming: platforms.feishu probe skipped", exc_info=True)
+        return None
+
+
+def _warn_if_official_feishu_platform_enabled() -> None:
+    if _official_feishu_platform_enabled():
+        _logger.warning(
+            "feishu-streaming: official 'feishu' plugin is active and platforms.feishu is (or will be) "
+            "enabled — both platforms would connect with the same Feishu app (duplicate WebSocket / "
+            "double replies). Set `platforms.feishu.enabled: false` in config.yaml to keep only "
+            "feishu-streaming. (Config not modified.)"
+        )
 
 
 

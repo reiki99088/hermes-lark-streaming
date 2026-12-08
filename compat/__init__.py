@@ -2,6 +2,7 @@
 
 from .hermes_api import (
     build_session_key,
+    clarify_gateway_module,
     env_cred_class,
     resolve_gateway_model,
     safe_schedule_threadsafe,
@@ -9,6 +10,7 @@ from .hermes_api import (
 
 __all__ = [
     "build_session_key",
+    "clarify_gateway_module",
     "env_cred_class",
     "resolve_gateway_model",
     "safe_schedule_threadsafe",

@@ -207,15 +207,29 @@ class TestOneshotGates:
         assert client.replies and client.replies[0][0] == "om_root_msg"
         assert client.sent_cards == []
 
-    async def test_r1_unwrapped_content(self):
-        """wrap_response=false：无包装头 → 兜底标题 Cronjob."""
+    async def test_r1_unwrapped_content(self, monkeypatch):
+        """wrap_response=false：无包装头 → 不加 "Cronjob" 兜底标题，正文即原文.
+
+        本地 fork 的有意差异（管理员决定以本地行为为准，2026-12-09）：上游 v2.0.14
+        对无包装头的 cron 投递兜底补 "**Cronjob**" 标题；本地补丁（2026-12-02，
+        adapter._send_oneshot_card）让标题/页脚跟随官方 wrap_response——无包装头时
+        只出正文卡（查到任务名时才由 _cron_card_meta 生成头尾）。这里把任务元数据
+        查询固定为“查无此任务”，避免读取运行环境里的真实 cron 任务。
+        """
+        from hermes_lark_streaming.plugin import adapter as adapter_module
+
+        monkeypatch.setattr(adapter_module, "_cron_card_meta", lambda job_id, body: ("", "", False))
         client, comp = _FakeClient(), _FakeComposer()
         adapter = _bare_adapter(client, comp)
         raw = "plain output"
         meta = {"job_id": "j4"}
         await adapter._send_oneshot_card("oc_c", raw, meta, classify_send(raw, meta))
-        card = client.sent_cards[0]
-        assert card["body"]["elements"][0]["text"]["content"] == "**Cronjob**"
+        elements = client.sent_cards[0]["body"]["elements"]
+        first = elements[0]
+        assert first.get("text", {}).get("content") != "**Cronjob**"
+        assert "Cronjob" not in str(first)
+        assert first == {"tag": "markdown", "content": raw}
+        assert len(elements) == 1
 
     async def test_r2_final_without_active_card(self):
         client, comp = _FakeClient(), _FakeComposer()
