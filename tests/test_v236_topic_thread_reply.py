@@ -24,7 +24,7 @@ import pytest
 from hermes_lark_streaming.cardkit.cards import build_streaming_card_v2
 from hermes_lark_streaming.composer.classify import classify_send
 from hermes_lark_streaming.composer.engine import FrameComposer
-from hermes_lark_streaming.feishu.client import FeishuClient
+from hermes_lark_streaming.feishu.client import MSG_NOT_FOUND, FeishuAPIError, FeishuClient
 from hermes_lark_streaming.plugin import clarify as clarify_mod
 from hermes_lark_streaming.plugin.adapter import _ANCHOR_CACHE_MAX, FeishuStreamingAdapter
 
@@ -199,7 +199,9 @@ class _EngineClient:
     async def reply_card_by_id(self, message_id, card_id, **kw):
         self.replies.append((message_id, card_id, kw))
         if self.reply_fails:
-            raise RuntimeError("reply failed")
+            # 合并上游 v2.0.36：仅「锚点确定不可用」才允许直发兜底（结果未知不重发），
+            # 故模拟确定性锚点错误（消息不存在），测试意图（兜底投话题）不变。
+            raise FeishuAPIError("reply failed", code=MSG_NOT_FOUND)
         return "om_reply"
 
     async def send_card_by_id_to_chat(self, chat_id, card_id, **kw):
@@ -296,7 +298,9 @@ class _OneshotClient:
     async def reply_card(self, message_id, card, **kw):
         self.replies.append((message_id, kw))
         if self.reply_fails:
-            raise RuntimeError("reply failed")
+            # 合并上游 v2.0.36：仅「锚点确定不可用」才允许直发兜底（结果未知不重发），
+            # 故模拟确定性锚点错误（消息不存在），测试意图（兜底投话题）不变。
+            raise FeishuAPIError("reply failed", code=MSG_NOT_FOUND)
         return "om_reply"
 
     async def send_card_to_chat(self, chat_id, card, **kw):
@@ -619,3 +623,69 @@ class TestClarifyReplyFallback:
         assert client.replies == [("om_plain", {})]
         assert client.directs == [("oc_g", {})]
         assert recorded == "om_direct"
+
+
+# ---------------------------------------------------------------------------
+# 合并上游 v2.0.36：上游新增建卡/发卡位同样留在话题内
+# ---------------------------------------------------------------------------
+
+
+class _FinalizeEngineClient(_EngineClient):
+    async def cardkit_update(self, card_id, card, *, sequence=0):
+        return None
+
+    async def cardkit_batch_update(self, card_id, actions, *, sequence=0):
+        return None
+
+    async def cardkit_close_streaming(self, card_id, sequence=0, *, summary=""):
+        return None
+
+
+class TestMergedUpstreamPaths:
+    async def test_toolless_final_turn_card_goes_to_anchor_topic(self):
+        """上游纯文本回合 final 建 turn 卡（直发语义）：锚点话题已知 → 直发投话题."""
+        from hermes_lark_streaming.composer.classify import CH_FINAL, ClassifyResult
+
+        client = _FinalizeEngineClient()
+        comp = _composer(client, {"om_a": "omt_A"})
+        res = await comp.handle_send(
+            "oc_g", "正文答案", "om_a", {"notify": True},
+            ClassifyResult(CH_FINAL, kind="final", raw_content="正文答案"),
+        )
+        assert res is not None and res.success
+        assert client.replies == []
+        assert client.directs == [("oc_g", "card_1", {"thread_id": "omt_A"})]
+
+    async def test_toolless_final_non_topic_unchanged(self):
+        from hermes_lark_streaming.composer.classify import CH_FINAL, ClassifyResult
+
+        client = _FinalizeEngineClient()
+        comp = _composer(client, {"om_a": "omt_A"})
+        await comp.handle_send(
+            "oc_g", "正文答案", "om_plain", {"notify": True},
+            ClassifyResult(CH_FINAL, kind="final", raw_content="正文答案"),
+        )
+        assert client.replies == []
+        assert client.directs == [("oc_g", "card_1", {})], "无话题：上游直发调用逐字不变"
+
+    async def test_clarify_form_card_gets_topic_metadata(self, monkeypatch):
+        """上游多选表单卡经内置 _send_interactive_card 发出 → 同样补齐话题元数据."""
+        import sys
+        import types
+
+        entry = SimpleNamespace(multi_select=True, choices=["x", "y"], session_key="sk")
+        tools = types.ModuleType("tools")
+        gateway = types.ModuleType("tools.clarify_gateway")
+        gateway.get_pending = lambda clarify_id: entry
+        tools.clarify_gateway = gateway
+        monkeypatch.setitem(sys.modules, "tools", tools)
+        monkeypatch.setitem(sys.modules, "tools.clarify_gateway", gateway)
+
+        a = _oneshot_adapter(None, {"om_a": "omt_A"})
+        a._composer = None
+        a._inbound_anchor = {"oc_g": ("om_a", time.monotonic())}
+        a._clarify_state = {}
+        a._send_interactive_card = AsyncMock(return_value=SimpleNamespace(success=True))
+        await a.send_clarify("oc_g", "Q?", ["x", "y"], "cid_form", session_key="sk", metadata=None)
+        meta = a._send_interactive_card.await_args.args[2]
+        assert meta == {"thread_id": "omt_A", "reply_to_message_id": "om_a"}

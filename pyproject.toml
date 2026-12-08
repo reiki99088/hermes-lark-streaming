@@ -1,9 +1,23 @@
-[build-system]
-requires = ["setuptools>=68.0", "wheel"]
-build-backend = "setuptools.build_meta"
-
+# Metadata-only plugin: deliberately NO [build-system] (v2.0.34 post-release
+# fix; version untouched). hermes pm collects one uv workspace member per
+# plugin *path* and only renames virtual members (no [build-system] and no
+# tool.uv.package = true) to a unique `hermes-plugin-<path-hash>` key; a
+# buildable member keeps its declared [project].name, so this plugin enabled
+# in two profiles aborted every `hermes pm install` with "Two workspace
+# members are both named `hermes-lark-streaming`" — the whole dependency
+# generation failed and every plugin's python dependencies silently never
+# landed (e.g. the memory provider's mem0ai). Nothing in the ecosystem builds
+# or installs this plugin as a wheel: the hermes plugin loader imports
+# __init__.py straight from the plugin directory, and the python dependencies
+# below still resolve through the virtual member. Dropping the backend lets
+# any number of profile copies coexist.
 [project]
 name = "hermes-lark-streaming"
+# uv rejects any [project] table whose version is neither set nor dynamic
+# (hermes pm would inject 0.0.0 into its workspace copy otherwise). Keep it
+# dynamic: the single source of truth remains plugin.yaml (__init__.py parses
+# it into __version__); with no build backend nothing resolves the dynamic
+# value, which virtual members accept.
 dynamic = ["version"]
 description = "Feishu/Lark CardKit v2.0 streaming cards for Hermes Agent — plugin edition"
 readme = "README.md"
@@ -31,7 +45,12 @@ dependencies = [
     "PyYAML>=6.0,<7.0",
 ]
 
-[project.optional-dependencies]
+# Dev tooling is a PEP 735 dependency-group, not a package extra: the plugin
+# is metadata-only (no build backend, no wheel, no package consumers), so
+# [project.optional-dependencies] has no installer left to hang on. Install
+# with `pip install --group dev` (pip >= 25.1) or `uv sync --group dev`;
+# CI (sync-from-gitee.yml) installs from this single source of truth.
+[dependency-groups]
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21.0",
@@ -41,33 +60,16 @@ dev = [
 # The plugin code lives at the repo root (alongside plugin.yaml):
 # root holds only __init__.py / __main__.py; runtime subpackages are direct
 # children (plugin/ = hermes integration layer, cardkit|composer|feishu|config
-# = card platform engine). When loaded as a Hermes directory plugin, the
-# plugin loader imports __init__.py directly from this directory.
-# For pip installs, the repo root is mapped as "hermes_lark_streaming".
-[tool.setuptools.package-dir]
-hermes_lark_streaming = "."
-
-# Single source of truth remains plugin.yaml: __init__.py parses it into
-# __version__, setuptools resolves the dynamic version from that attribute.
-[tool.setuptools.dynamic]
-version = {attr = "hermes_lark_streaming.__version__"}
-
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["cardkit*", "feishu*", "config*", "plugin*", "composer*"]
-
-[tool.setuptools.package-data]
-hermes_lark_streaming = ["plugin.yaml"]
+# = card platform engine). The hermes plugin loader imports __init__.py
+# directly from this directory — the [project] table above is dependency
+# metadata only; no wheel is ever built from it.
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # NOTE: no pythonpath needed — conftest.py registers the repo root
 # as the hermes_lark_streaming package via importlib.
 asyncio_mode = "auto"
-# Integration tests require HERMES_SRC_DIR (set by hermes-integration-test.yml).
-# Exclude from default `pytest tests/` run to avoid 25 skipped in sync-from-gitee.
-# Run explicitly: `pytest tests/integration/`
-norecursedirs = ["tests/integration"]
+asyncio_default_fixture_loop_scope = "function"
 filterwarnings = [
     # lark_oapi uses deprecated datetime.utcfromtimestamp (Python 3.12+)
     "ignore:datetime.datetime.utcfromtimestamp:DeprecationWarning",
@@ -77,3 +79,9 @@ filterwarnings = [
     "ignore:pkg_resources is deprecated as an API:DeprecationWarning",
     "ignore:Deprecated call to:DeprecationWarning",
 ]
+# uv/pm: explicit empty package set — a metadata-only member is still built by uv's
+# implicit legacy setuptools backend when the workspace installs it, and setuptools
+# refuses flat-layout auto-discovery here (multiple top-level dirs: cardkit, composer,
+# config, feishu, plugin, assets). Declaring no packages makes that build a no-op.
+[tool.setuptools]
+packages = []

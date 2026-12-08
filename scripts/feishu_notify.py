@@ -39,6 +39,7 @@ import sys
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
+from urllib.parse import quote, quote_plus
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -186,6 +187,16 @@ def _parse_ts(raw: str) -> datetime | None:
         return None
 
 
+def _redact_gitee_error(exc: Exception, token: str) -> str:
+    """Remove raw and URL-encoded access tokens before an exception reaches logs."""
+    detail = str(exc)
+    variants = {token, quote(token, safe=""), quote_plus(token)} if token else set()
+    for exposed in sorted(variants, key=len, reverse=True):
+        if exposed:
+            detail = detail.replace(exposed, "<redacted>")
+    return detail
+
+
 def _fetch_gitee(kind: str, owner: str, repo: str, token: str) -> list[dict]:
     query = f"state=all&direction=desc&per_page=30&access_token={token}"
     if kind == "pulls":
@@ -225,7 +236,8 @@ def cmd_gitee_digest() -> None:
                 if updated is not None and updated > last:
                     items.append((label, entry))
     except Exception as exc:  # noqa: BLE001
-        print(f"[feishu_notify] Gitee API 查询失败: {exc}", file=sys.stderr)
+        detail = _redact_gitee_error(exc, token)
+        print(f"[feishu_notify] Gitee API 查询失败: {detail}", file=sys.stderr)
         return
 
     if not items:
@@ -308,14 +320,23 @@ def cmd_ci_report() -> None:
     run_id = os.environ.get("RUN_ID", "")
     server = os.environ.get("SERVER_URL", "https://github.com")
     trigger = os.environ.get("TRIGGER", "")
+    force_reverify = os.environ.get("FORCE_REVERIFY", "").strip().lower() == "true"
     unit_t, unit_f, unit_l = _summarize_junit("unit_test_report.xml")
     e2e_t, e2e_f, e2e_l = _summarize_junit("e2e_report.xml")
     total, failed = unit_t + e2e_t, unit_f + e2e_f
 
     ok = exit_code == "0"
     template = "green" if ok else "red"
-    status = "✅ 测试通过" if ok else "❌ 测试失败"
     summary = f"{total} 用例 · {failed} 失败" if total else "未运行"
+    if force_reverify:
+        # 重验收口卡（无新代码的 force_tests dispatch）：标题与状态行明示
+        # "重验"，跟真实同步的报告区分开（用户裁决 2026-11-11 方案1：
+        # 连续失败后群里需要一条已恢复绿卡，读卡人才知道伤已收口）。
+        title = "Gitee→GitHub 重验报告"
+        status = "✅ 重验通过（无新代码）" if ok else "❌ 重验失败"
+    else:
+        title = "Gitee→GitHub 同步报告"
+        status = "✅ 测试通过" if ok else "❌ 测试失败"
     trigger_label = "⏰ 定时同步" if trigger == "schedule" else "👆 手动触发"
 
     sections = [
@@ -334,7 +355,7 @@ def cmd_ci_report() -> None:
     if failure_lines:
         sections.append("**失败用例**\n" + "\n".join(failure_lines[:15]))
     link = _link("🔗 查看 Actions", f"{server}/{repo}/actions/runs/{run_id}") if repo and run_id else None
-    send_card("Gitee→GitHub 同步报告", template, sections, link)
+    send_card(title, template, sections, link)
 
 
 # ---------------------------------------------------------------------------
@@ -343,18 +364,55 @@ def cmd_ci_report() -> None:
 
 
 def cmd_hermes_release() -> None:
-    """hermes-agent 上游新版提醒（继承面兼容性需人工 E2E 验证）。"""
+    """hermes-agent 新版本兼容性报告（自动测试后的最终结论，2026-11-11 用户验收语义）.
+
+    用户裁决：推送必须给出「更新内容 + 插件是否兼容」的结果，而不是建议
+    人工去做哪些测试。工作流（hermes-release-watch.yml）在检测到新版本后
+    自动拉取新版源码与本插件最新代码跑 scripts/compat_probe.py（S1 源码
+    导入 / S2 插件绑定 / S3 继承面 fail-fast / S4 官方表面清单 / S5 回归
+    测试），本命令消费其结论与明细。
+
+    环境变量：
+      HERMES_LATEST / HERMES_LAST   新版 tag / 上次已记录版本
+      COMPAT_VERDICT                pass | fail（探测脚本结论）
+      COMPAT_SUMMARY                探测明细（多行，工作流从报告 JSON 渲染）
+      HERMES_NOTES                  release notes 摘要（工作流截断）
+    """
     latest = os.environ.get("HERMES_LATEST", "unknown")
     last = os.environ.get("HERMES_LAST", "none")
+    verdict = os.environ.get("COMPAT_VERDICT", "").strip().lower()
+    summary = os.environ.get("COMPAT_SUMMARY", "").strip()
+    notes = os.environ.get("HERMES_NOTES", "").strip()
+
+    if verdict == "pass":
+        head = f"✅ **结论：插件兼容 hermes-agent {latest}**"
+        color = "green"
+    elif verdict == "fail":
+        head = f"❌ **结论：插件与 hermes-agent {latest} 存在失配**"
+        color = "red"
+    else:
+        # verdict 缺失 = 兼容性测试未能产出结论（工作流异常）：如实呈现，
+        # 不冒充结论、也不退回旧的"建议动作"文案。
+        head = "⚠️ **结论：兼容性验证未完成（CI 异常）**"
+        color = "orange"
+
     sections = [
-        f"**hermes-agent** 发布新版本：**{latest}**（上次已记录：{last}）",
-        "建议动作：\n"
-        "1. 在测试服务器 checkout 新版本并重启网关；\n"
-        "2. 跑 `scripts/e2e_v2.py --scenario full,reply` 真飞书验证；\n"
-        "3. 插件继承面 fail-fast 探测会在启动日志明确报出失配点（若有）；\n"
-        "4. 验证通过后再升级生产网关。",
+        head,
+        f"**版本**：{latest}（上次已记录：{last}）",
     ]
-    send_card(f"⬆️ hermes-agent 新版本 {latest}", "orange", sections, _link("🔗 查看发布页", "https://github.com/NousResearch/hermes-agent/releases"))
+    if notes:
+        sections.append(f"**更新内容**：\n{notes}")
+    if summary:
+        sections.append(f"**验证明细**：\n{summary}")
+    if verdict != "pass" and verdict:
+        sections.append(
+            "升级生产网关前请先处理失配项；插件继承面 fail-fast 探测也会在"
+            "启动日志拒绝带伤启动（内容永不丢红线不涉及）。"
+        )
+    send_card(
+        f"⬆️ hermes-agent {latest} 兼容性报告", color, sections,
+        _link("🔗 查看发布页", "https://github.com/NousResearch/hermes-agent/releases"),
+    )
 
 
 # ---------------------------------------------------------------------------

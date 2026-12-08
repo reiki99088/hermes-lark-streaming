@@ -1,6 +1,24 @@
 # 更新日志
 
-## v2.0.36（2026-12-03）
+## v2.0.36（2026-11-19；本地 fork 合并 2026-12-09）
+
+| 类型 | 问题/功能 | 原因 | 修复/说明 |
+|---|---|---|---|
+| 修复 | 澄清卡只支持单选，多选与开放题没有交互控件 | 内置 Clarify 卡的 `send_clarify` 只渲染“一题一排按钮”，开放题按纯文本发送，用户无法在飞书里完成多选或填写开放回答 | 多选改用官方 CardKit 2.0 `form` + `multi_select_static`，开放题用 `form` + `input`，提交回调从 `event.action.form_value` 读取；多选索引映射回原始选项标签，回传给 Hermes 的仍是多选 JSON 数组格式 |
+| 修复 | 表单卡提交/超时被飞书拒绝，报 `200830` | 飞书错误码 200830：JSON 2.0 卡片不能被更新为 JSON 1.0 卡片；表单卡是 2.0，但结算与收口复用了内置 1.0 结算卡 | 表单卡的提交确认卡、过期卡与超时收口卡全部改为 schema 2.0，并单独覆盖表单卡的 `retire_clarify_card`；按钮式单选卡继续走内置路径 |
+| 修复 | 澄清前的说明文字单独发成一条原生文本 | Hermes 的 `clarify_context_callback` 单独下发“问题前的说明”，此时还没有活跃回合卡，插件按普通 commentary 原生发送，用户看到“先一条文本、再一张交互卡” | 识别“无活跃卡 + 无回合锚 + `_interim_send` 的对话性说明”，在卡片建立前不再单独出文本；带锚的正常 commentary 仍走面板/early-create |
+| 优化 | 模型一次提交多题 Clarify 时，用户只看到第一题 | Hermes core 逐题调用 `send_clarify`，后续题目按顺序等待；多题会串成多张卡，而无 `choices` 的多选题实际是开放题 | 平台注册时声明 `platform_hint`：本平台一次 Clarify 只问一个问题，`multi_select=true` 必须同时给出 `choices`；多题行为在 README/SKILL/API 中写明 |
+| 架构 | 插件直接散落导入 Hermes 私有模块 | `gateway.run._resolve_gateway_model`、`gateway.session.build_session_key`、`gateway.platform_env.EnvCred`、`agent.async_utils.safe_schedule_threadsafe` 等私有接口散在业务代码里，Hermes 升级后排查面过大 | 新增 `compat/hermes_api.py` 集中承载这些私有调用，业务代码只经兼容层取用，升级时只需检查一个文件 |
+| 文档 | 开发路径与多 profile 规则缺失 | 文档未说明如何定位当前 profile 目录，也未提示多 profile 同名插件副本不可直接覆盖 | README/SKILL/API 补充：路径一律以 `hermes config path` 为准，多 profile 副本先逐份审计再同步；测试统一使用仓库本地 `.venv`，避免受 Hermes 托管 Python 影响 |
+| 验收 | 上述修复需要真实飞书证据 | mock 不能证明卡片渲染、提交回调与引用关系 | 真机确认：单选按钮卡、多选下拉表单卡、开放题输入表单卡提交均正常，无 `200830`；`pytest tests/` 969 passed；`hermes plugins validate` Passed |
+
+> 审计方法：以真实飞书会话（单选 / 多选 / 开放题三类澄清卡）与飞书 API 消息查询为准，按“飞书官方文档 → Hermes 0.23.2 源码 → 插件实现 → 生产日志”四方交叉核对；错误码语义取飞书官方《卡片回传交互回调》错误码表；每项修复先写失败测试再实现。
+>
+> 已知限制：表单组件需飞书客户端 7.20 及以上（CardKit 2.0 基础要求），低版本客户端会显示升级提示；一次 Clarify 仍只渲染一个题目，多题由 Hermes 串行成多张卡；「服务端已应用、响应丢失」类故障注入与慢网络停机 seal 仍属后续验收范围。
+
+### 本地补丁（fork 维护）：话题模式群回复留在话题内（2026-12-03）
+
+> 本小节为本地 fork 维护的补丁，非上游内容；随上游 v2.0.36 合并保留。
 
 > 取证：飞书「话题模式」群里用户在话题（`thread_id=omt_...`）内发消息，插件每张卡（流式回合卡 / 一次性定稿卡 / clarify 卡）都在群里另起新话题。根因：插件全部回复走 `ReplyMessageRequestBody` 从不设 `reply_in_thread`；reply 失败的直发兜底用 `receive_id_type=chat_id`；hermes 本体只对平台名恰为 `feishu` 的事件补话题元数据，本插件拿不到。参考内置飞书 `adapter._send_raw_message` 话题分支对齐。
 
@@ -13,6 +31,39 @@
 | 已知 | 话题映射仅存插件内存，网关重启后首条回复可能仍按旧行为（用户下一条消息即重新记录），可接受 |
 | 版本 | `plugin.yaml: version 2.0.36` |
 | 验证 | 新增 `tests/test_v236_topic_thread_reply.py` 46 例（入站记录/同群双话题/淘汰、client 请求体、engine/oneshot/clarify 话题与非话题回归）；全量 898 passed，5 failed 均为既有基线失败 |
+| 合并 | 与上游 v2.0.36 合并整合：composer `_create_card` 话题 reply/直发与上游「reply 结果未知不盲目直发、直发异常 `retryable=False`」语义叠加；oneshot `_send_oneshot_card` 同理；上游新增建卡位（commentary early-create、纯文本回合 final turn 卡）同样透传话题（纯文本回合 final 维持上游直发语义，仅话题已知时改投话题）；上游 Clarify 多选/开放题表单卡同经 `_clarify_topic_metadata` 补齐话题元数据；上游「仅确定性锚点错误才直发」后，`test_v236_topic_thread_reply.py` 的 reply 失败模拟改抛 `FeishuAPIError(code=1000023)`，并新增 3 例覆盖上述整合点（共 60 例）。合并后全量 1028 passed，1 failed 为既有基线 `test_v214_oneshot_cards::test_r1_unwrapped_content`（本地 cron wrap_response=off 不强补 "Cronjob" 标题补丁的有意差异） |
+
+---
+
+## v2.0.35（2026-11-12）
+
+| 类型 | 问题/功能 | 原因 | 修复/说明 |
+|---|---|---|---|
+| 安全 | E2E 仅凭凭证存在就切到真实飞书 | 普通回归或 compat probe 可能误发连通性文本和卡片 | pytest E2E、独立场景脚本与兼容探针统一默认 mock；只有精确 `FEISHU_E2E_REAL=1` 且 APP_ID/SECRET/CHAT_ID 齐全才允许 real，其他取值一律不授权 |
+| 修复 | 配置路径、缓存和凭证读取未完整遵循 profile 作用域 | 写死 home 或裸读进程环境可能落到默认 profile，命名 profile 间出现配置/凭证串用 | 使用官方 `get_hermes_home()` / `hermes_home_key()` 与 scoped secret；配置缓存按 profile 隔离，standalone/最小环境保留本地兼容回退 |
+| 架构 | 注册期自动注入或迁移配置 | 插件启用不应隐式改写用户配置，旧文档的“零注入”与实际行为不一致 | `register()` 只做依赖检查和平台注册；可选 `feishu_streaming` 由用户显式配置，V1 migration/cleanup 仅经显式入口执行 |
+| 功能 | `.env` 凭证不能完整驱动自定义平台，standalone 发送绕过卡片层 | 自定义平台未声明内置同款的 env 桥接，standalone 直接使用内置发送会退化为纯文本 | 注册官方 `EnvCred` / env-enable、授权字段与 home channel；standalone sender 构造 `FeishuStreamingAdapter`，返回 `feishu-streaming` 平台身份并复用卡片出站 |
+| 修复 | 定稿重试可能重复页脚，关流失败后无法只补关流 | 非幂等 `add_elements` 在“服务端已应用、响应丢失/sequence 冲突”时不能盲目重放；官方 `partial_update_element` 禁止携带 `tag`（300312） | 页脚带稳定 element ID 并记录 add 已尝试；后续只定点更新，`partial_element` 剔除 `tag`，只有明确元素不存在才重新 add；重复 finalize 与 watchdog 按缺失阶段补页脚或 close_streaming |
+| 修复 | 降级卡已成功写入全文并关流，原生链路仍可能再次投递 | 调用方只收到笼统失败，无法区分“内容已安全落卡”和“需要原生重发” | send/edit/native 在 degraded seal 成功后返回已消费成功；真正未完成时才回退，避免双份正文 |
+| 修复 | reply/直发响应结果未知时直接再发一张卡或触发自动重试 | 首次投递可能已在服务端生效，盲目直发、Hermes 自动重试或原生回退都会制造重复消息 | 已确认锚点不可用才允许直发；reply/直发未知结果统一 `retryable=False`，不伪造成功，也不进入 Hermes/原生二次投递；降级正文落卡与关流成功分开判定 |
+| 修复 | 中文/繁体后台通知被误当进度，commentary 无 reply_to 时被误归后台 | 通知模板覆盖不全，且把 reply_to 当作唯一对话性判据会随上游帧形状变化失效；任意插件 interim 又可能没有后续 finalize | 补齐精确后台模板；只有确认回合锚的 commentary 才可 early-create，未确认通知回原生；standalone 标记非回合投递，普通独立正文不再被宽吸收进面板 |
+| 修复 | 本地 CLI 诊断和 smoke 参数错误仍可能返回成功 | 状态、凭证、依赖和写入失败没有统一反映到退出码，Windows 运行时解释器发现也不完整 | status/verify/doctor/cleanup 在缺凭证、缺 Hermes、写失败等情况下返回非零；补充 Windows/Linux 托管环境解释器发现，smoke 的 `--with-hermes` 强制显式路径 |
+| 安全 | Gitee API 异常可能把 access token 打进日志 | 异常 URL 的 query 会包含原始或 URL 编码后的凭证 | 通知脚本在输出异常前同时脱敏原始与编码后的 token，日志仅保留 `<redacted>` |
+| CI | 测试/兼容探针失败可能被流水线吞掉，发布目标与被测提交不一致 | 管道退出码、无结论输出和镜像顺序处理不严会把未验证代码当成已验证 | 记录真实 pytest/probe 退出码，只有明确 pass/fail 才推进对应状态；先检出并测试 Gitee tip 再镜像，已有 Release 的 target 必须匹配被测 SHA；远端认证改用一次性 header，不嵌入 URL；GitHub Actions 全部固定到完整 commit SHA |
+| 优化 | watchdog 定时器与建卡前 pending 可能累积 | 短回合重复 arm、无客户端假成功和无限暂存会增加事件循环与内存压力 | 每 chat 单 watchdog 句柄并校验 card/turn，终态/清理路径统一取消；无客户端返回不可重试失败，pending 按合并语义去重并限制为最新 64 行 |
+| 文档 | 安装、迁移、配置与排障文档仍含手工环境操作和过期契约 | 人类与 Agent 可能照文档写 secret 到 YAML、手工维护运行环境、使用危险进程/锁操作或误跑真实 E2E | 重写 README、SKILL、API；统一真实 Gitee URL 与官方 install/update/uninstall/config 命令，补齐 V1→V2、回滚、完整配置、mock/real 红线、故障排查及脱敏 Issue 模板 |
+| 验收 | 合并修复不能只依赖子代理汇报 | A/B/C 并行实现后必须同一代码复核 | 全量 mock `946 passed`；`python scripts/smoke_v2.py` 13/13；实际 `hermes plugins validate` Passed（存量 private imports 与 dump_all_env 警告保留） |
+| 真飞书 | mock 不能证明真实卡片渲染与 reply 关系 | 卡片行为、页脚定点更新和边界窗口需专用会话实写验证 | 经授权以 `FEISHU_E2E_REAL=1` 执行 connect/answer/full/reply/oneshot/progress/interim/burst/clarify/plain/native：`67/67` PASS（native 边界脚本等待后重跑，未算作插件失败）；另固定 ID 页脚二次 `partial_update_element` 真卡通过（card_id=7707223425866664892）。关键 `om_`：connect=om_x100b606c886608a…、answer=om_x100b606c881520a…、full=om_x100b606c89acb4a…、reply=om_x100b606c89218cb…、oneshot=om_x100b606c86f6b4b… |
+| 修复 | 纯文本回合 `show_reasoning=true` 时推理暴露在卡正文、无折叠面板 | 无工具调用/无流式帧的回合在 final 前无活跃卡；adapter 将 `CH_FINAL + 无活跃卡` 一律走 oneshot final（`build_gateway_card`），而 reasoning 折叠只在回合卡 `_finalize` 路径生效 | 入站记录事件类型（message/command）；普通文本/媒体回合 final 无活跃卡时由 composer 建 turn 卡并 `_finalize`，推理进折叠面板；命令回复与无锚点回合外通知保持 oneshot。`_extract_reasoning_block` 补齐 `code/blockquote/subtext` 三种官方 reasoning_style |
+| 修复 | 纯文本回合定稿补面板报 300314 `not find elementID` | 建卡时无 `status_lines`，卡上从未插入面板；`_reseal_panel` 无条件 `delete_elements(agent_process_panel)` | 按 `state.panel_on_card` 决定 delete/add：显式 `False` 只 add；字段缺失保持旧行为（兼容旧状态/测试桩） |
+| 修复 | `compat_probe` S4 在 0.23.2+ 误报不兼容 | S4 清单混入插件自身 `FeishuClient` 方法（`send_stream_frame/cardkit_*/send_card_to_chat/reply_card_by_id`），并非内置 `FeishuAdapter` 基类表面 | S4 收敛为插件运行时真正依赖的基类 8 项；补契约测试锁定 |
+| 修复 | 兼容探针 S5 在 hermes 源码环境跑全套时 2 个测试桩失败 | 测试桩固定 patch `_MissingBuiltin`，真实基类环境下打偏，真实 `send` 执行后缺 `_client` | 测试桩改为 patch `type(stub)` 的实际直接基类，两种环境同一语义 |
+| 验收 | 纯文本回合修复的回归与真飞书定向验证 | mock 不能证明折叠面板真实落卡 | `pytest tests/` 956 passed；compat_probe S1-S5 PASS（S5 956 passed）；smoke 13/13；真飞书纯文本回合 final + reasoning 定向卡发送成功（`om_x100b608b32888480cf1a54f96d1da6e`） |
+
+> 审计方法：以当前工作区代码/测试、Hermes 0.23.1 实际 CLI `--help`、内置 Feishu 的 `EnvCred`/注册实现及官方插件文档交叉核对；投递故障按“服务端已应用但响应未知”审查，文档中的命令、默认值和出站契约逐项回查实现。初审后另做独立规格/质量两轮审查，补测 Hermes 自动重试、原生回退、单次 final、非回合插件通知和 standalone 分类入口并逐项修复。11-15 生产日志（09:23 纯文本回合无 `card created`、09:28 工具回合有）+ 插件代码路径 + Hermes 0.23.2 `run_turn_persistence`/`platforms/base` 源码三方互证，补测纯文本回合 reasoning 折叠与 compat_probe S4/S5。
+>
+> 已知限制：已在专用会话完成主要真实飞书 E2E，但“服务端已应用、响应丢失”故障注入、慢网络停机 seal、全语言通知模板和当前网关内非 mock turn 仍属后续验收范围。mock 不能证明飞书客户端最终视觉与引用关系；内置适配器继承面仍受 Hermes 上游变更影响，失配时应明确报错而不是静默降级。V1 cleanup 依赖原 V1 代码仍在，缺失时须先恢复原代码与备份。
+---
 
 ## v2.0.34（2026-11-10）
 
