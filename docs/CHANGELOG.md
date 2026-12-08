@@ -10,6 +10,7 @@
 | 适配 | 官方插件依赖声明 | 需保证官方插件先于本插件 import + `register()` | `plugin.yaml` 新增 `requires_plugins: [{id: feishu}]`（不写 `version_range`，旧 Hermes 不误判；1.0.0/0.23.5 均只影响加载顺序、缺失仅警告）；`requires_hermes` 维持 `>=0.23`；description 补充 1.0.0 前置条件 |
 | 适配 | `register()` 运行时自检 | `requires_plugins` 不阻止加载 | `ctx.has_plugin("feishu")` 为 False 且旧内置也不可导入 → 抛带安装指引的 RuntimeError；ctx 无 `has_plugin`（旧 Hermes）时跳过探测。基类来自官方插件时只读检查 `platforms.feishu`：显式 `enabled: true`，或未显式关闭且 `extra.app_id` / `FEISHU_APP_ID`+`FEISHU_APP_SECRET` 齐全（官方 `env_enablement_fn` 会自动启用）→ 记 WARNING 提示重复连接；**不改写任何配置** |
 | 适配 | 导入期绑定的兜底重建 | 导入期官方插件若尚未加载（加载顺序被打乱等边缘场景）只能在 `register()` 时重建类；旧重建借用方法函数，`__class__` cell 仍指向旧类，实例化即 `super()` TypeError | 重建时克隆所有带 `__class__` cell 的方法（含 staticmethod/classmethod/property），cell 改指新类；旧类对象不被改写。子进程测试覆盖“占位基类导入 → register 时官方已在 → 实例化与零参 `super()` 正确” |
+| 修复 | 多 profile 基类绑定错位 | 导入期只缓存首次解析到的官方 `FeishuAdapter`；导入时仅有 profile A 的 `hermes_plugins.feishu`、之后 profile B 的 `__home_<digest>` 包才加载时，B 的 `register()` 仍拿到 A 的类与门面函数 | `register(ctx)` 按当前 profile（`ctx._manager.scope_key` + 加载器 `_BARE_MODULE_SCOPE`，回退本插件模块名后缀）重新解析官方基类；与当前绑定不同则按基类重建/复用子类（零参 `super()` 身份正确），并同步 `adapter_factory`、门面函数、独立发送器与根包导出的 `FeishuStreamingAdapter`；各 profile 互不覆盖。单 profile 全程 no-op，行为与日志不变 |
 | 适配 | 表单卡提交校验 | 0.23.5 与 1.0.0 官方插件的 `FeishuAdapter` 均已无 `_validate_card_action` 实例方法，校验搬到模块函数 `cards.validate_card_action(adapter, *, event, state, label, ident)`（官方 `feishu/cards/authz.py:62`，由 `adapter.py:95` 再导出）；多选/开放题表单提交会 AttributeError | 有旧方法就调用方法，否则调用基类门面模块的 `validate_card_action(self, ...)`，返回值语义不变 |
 | 适配 | clarify gateway 迁移 | 1.0.0 把 `tools.clarify_gateway` 搬到 `approval.clarify_gateway`（旧路径为自动生成的转发 shim） | 新增 `compat.clarify_gateway_module()`：优先 `approval.clarify_gateway`、回退 `tools.clarify_gateway`；`plugin/adapter.py`、`plugin/clarify.py` 全部经兼容层取用 |
 | 适配 | 安装提示 | 1.0.0 官方插件的 `check_feishu_requirements` 只报告不安装 | `install_hint` 同时给出 `hermes setup`（≤0.23.5）与 `hermes plugins install feishu`（≥0.23.6） |
@@ -17,7 +18,7 @@
 | 修复 | 单选按钮卡超时永不收口 | `retire_clarify_card` 先 `pop` 状态再委托 `super()`，基类拿到空状态直接返回 | 先只读判断 `form_kind`：单选卡状态原样交基类；只有 multi/text 表单才由插件 pop 并 patch 成 2.0 结算卡 |
 | 测试 | 本地 fork 有意差异固化 | `test_r1_unwrapped_content` 仍断言上游的 “Cronjob” 兜底标题 | 以本地行为为准：wrap_response=off（无包装头）的 cron 投递**不加**兜底标题，正文即原文；测试固定“查无此任务”避免读取运行环境中的真实 cron 任务。产品代码未改 |
 | 工具 | 冒烟/探针脚本写死旧路径 | `scripts/compat_probe.py`、`scripts/smoke_v2.py` 只认 `plugins.platforms.feishu.adapter` | 两者新增 `--feishu-plugin-dir`：按 1.0.0 加载器方式加载官方插件后复用插件同一解析函数，旧路径兜底保留；新增 `scripts/v1_load_smoke.py`（真实 1.0.0 源码 + 官方插件加载冒烟，`HERMES_HOME` 指向临时目录） |
-| 版本 | — | — | `plugin.yaml: version 2.1.0`（单一事实源；`pyproject.toml` 为 dynamic、`__version__` 读取 plugin.yaml） |
+| 版本 | — | — | `plugin.yaml: version 2.1.0`（运行时来源；`pyproject.toml` 显式 `version = "2.1.0"`、`__version__` 读取 plugin.yaml，测试断言三者一致） |
 | 验证 | — | — | 新增 `tests/test_hermes_v1_compat.py`（stub 覆盖官方包选择/旧路径兜底/全缺失报错/`PlatformEntry` 字段 ⊆ v1.0.0（ast 解析源码）/manifest/clarify 导入迁移/重复连接判定 + 3 个子进程类绑定用例）与 `tests/test_v210_retire_clarify.py`；全量 1055 passed、0 failed；`scripts/v1_load_smoke.py` 在 Hermes 1.0.0 源码 + 官方插件下 SMOKE OK（导入期即绑定官方 `FeishuAdapter`、kwargs ⊆ `PlatformEntry`、无凭据实例化成功） |
 
 **迁移说明（升级到 Hermes ≥0.23.6 / 1.0.0）**

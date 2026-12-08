@@ -14,11 +14,13 @@
 [project]
 name = "hermes-lark-streaming"
 # uv rejects any [project] table whose version is neither set nor dynamic
-# (hermes pm would inject 0.0.0 into its workspace copy otherwise). Keep it
-# dynamic: the single source of truth remains plugin.yaml (__init__.py parses
-# it into __version__); with no build backend nothing resolves the dynamic
-# value, which virtual members accept.
-dynamic = ["version"]
+# (hermes pm would inject 0.0.0 into its workspace copy otherwise). v2.1.0:
+# explicit static version (no longer dynamic) — a static version needs no
+# build backend, so the virtual-member setup above is unaffected. plugin.yaml
+# stays the runtime source (__init__.py parses it into __version__); keep this
+# value in lockstep with it (tests/test_version.py asserts
+# pyproject == plugin.yaml == __version__).
+version = "2.1.0"
 description = "Feishu/Lark CardKit v2.0 streaming cards for Hermes Agent — plugin edition"
 readme = "README.md"
 license = {text = "MIT"}

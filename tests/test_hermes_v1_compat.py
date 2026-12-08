@@ -12,7 +12,9 @@
 - ``approval.clarify_gateway`` 优先、``tools.clarify_gateway`` 回退；
 - ``platforms.feishu`` 重复连接告警判定；
 - 子进程：导入期绑定官方 stub 基类 / register 期重建后零参 ``super()`` 身份正确 /
-  表单提交校验走官方 ``validate_card_action`` 模块函数。
+  表单提交校验走官方 ``validate_card_action`` 模块函数；
+- 多 profile：``register(ctx)`` 按当前 profile 重新解析基类（ctx scope / 模块名后缀），
+  各 profile 子类互不覆盖、零参 ``super()`` 各命中自己的基类；单 profile 保持 no-op。
 
 隔离：进程内用例只经 ``monkeypatch`` 改 ``sys.modules`` 与模块全局（teardown 自动还原）；
 涉及类绑定/重建的用例在子进程中运行（``HERMES_HOME`` 指向临时目录）。
@@ -21,6 +23,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
 import logging
 import os
@@ -287,7 +290,8 @@ def test_plugin_yaml_requires_official_feishu_and_version_consistent() -> None:
     import tomllib
 
     project = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert project.get("dynamic") == ["version"] and "version" not in project
+    assert "dynamic" not in project
+    assert project.get("version") == version == hermes_lark_streaming.__version__
     changelog = (_REPO_ROOT / "docs" / "CHANGELOG.md").read_text(encoding="utf-8")
     assert f"## v{version}" in changelog
 
@@ -510,3 +514,203 @@ except RuntimeError as exc:
     print("NOBASE_OK")
 """, tmp_path)
     assert "NOBASE_OK" in out
+
+
+# ── 8. 多 profile：register(ctx) 按当前 profile 重新解析基类 ──────────────────
+# 进程内加载一份独立插件副本（与 1.0.0 加载器同款 ``hermes_plugins.<slug>[__home_*]``），
+# 不碰 conftest 注册的 ``hermes_lark_streaming``；fixture teardown 删除副本全部模块，
+# stub 官方包 / 加载器 / hermes_constants 经 monkeypatch 还原。
+_PLUGIN_SLUG = "hermes_plugins.feishu_streaming_platform"
+
+
+def _digest(scope_key: str) -> str:
+    return hashlib.sha256(scope_key.encode("utf-8")).hexdigest()[:12]
+
+
+def _profile_official(monkeypatch: pytest.MonkeyPatch, pkg_name: str, tag: str) -> types.ModuleType:
+    """注入一个 profile 的官方包；其 ``FeishuAdapter`` 以 ``tag`` 标识零参 super() 命中。"""
+    adapter_mod = _inject_package(monkeypatch, pkg_name)
+
+    class FeishuAdapter:
+        _CARD_ACTION_ROUTES = ()
+
+        def __init__(self, config):
+            self.config = config
+            self.init_calls = getattr(self, "init_calls", 0) + 1
+            self.base_tag = tag
+
+        async def send(self, *a, **k):
+            return tag
+
+        async def edit_message(self, *a, **k):
+            return tag
+
+        async def send_clarify(self, *a, **k):
+            return tag
+
+        async def delete_message(self, chat_id, message_id):
+            return (tag, chat_id, message_id)
+
+    FeishuAdapter.__module__ = adapter_mod.__name__
+    adapter_mod.FeishuAdapter = FeishuAdapter
+    adapter_mod._load_lark_oapi = lambda: False
+    adapter_mod.send_error = lambda message: (tag, message)
+    return adapter_mod
+
+
+def _load_plugin_copy(name: str) -> tuple[types.ModuleType, types.ModuleType]:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        name, str(_REPO_ROOT / "__init__.py"), submodule_search_locations=[str(_REPO_ROOT)])
+    assert spec is not None and spec.loader is not None
+    pkg = importlib.util.module_from_spec(spec)
+    pkg.__package__ = name
+    pkg.__path__ = [str(_REPO_ROOT)]  # type: ignore[attr-defined]
+    sys.modules[name] = pkg
+    spec.loader.exec_module(pkg)
+    return pkg, sys.modules[name + ".plugin.adapter"]
+
+
+def _set_bare_owner(monkeypatch: pytest.MonkeyPatch, owner: str) -> None:
+    """模拟 1.0.0 ``hermes_cli.plugins_loader._BARE_MODULE_SCOPE``：裸名官方包归属 ``owner``。"""
+    loader = types.ModuleType("hermes_cli.plugins_loader")
+    loader._BARE_MODULE_SCOPE = {"hermes_plugins.feishu": owner}  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugins_loader", loader)
+
+
+class _ScopedCtx(_RecordingCtx):
+    """1.0.0 ``PluginContext`` 替身：``_manager.scope_key`` 标识 profile。"""
+
+    def __init__(self, scope_key: str | None = None):
+        super().__init__(has_plugin=lambda pid: pid == "feishu")
+        if scope_key is not None:
+            self._manager = SimpleNamespace(scope_key=scope_key)
+
+
+def _register(pkg: types.ModuleType, PA: types.ModuleType, ctx: _ScopedCtx) -> type:
+    pkg.register(ctx)
+    assert ctx.kwargs, "register_platform not called"
+    return ctx.kwargs["adapter_factory"]
+
+
+def _assert_class_cells(cls: type) -> None:
+    for name, value in vars(cls).items():
+        fn = getattr(value, "__func__", value)
+        code = getattr(fn, "__code__", None)
+        if code is not None and "__class__" in code.co_freevars:
+            cell = fn.__closure__[code.co_freevars.index("__class__")]
+            assert cell.cell_contents is cls, name
+
+
+def _is_plugin_copy(name: str) -> bool:
+    return name == _PLUGIN_SLUG or name.startswith(_PLUGIN_SLUG + ".") \
+        or name.startswith(_PLUGIN_SLUG + "__home_")
+
+
+@pytest.fixture
+def plugin_copy_env(monkeypatch: pytest.MonkeyPatch):
+    # 套件内其他用例可能已在进程里留下同名插件副本：先经 monkeypatch 移走（teardown 还原），
+    # 保证这里加载的是本仓库当前源码。
+    for name in [n for n in sys.modules if _is_plugin_copy(n)]:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    _clear_official(monkeypatch)
+    _block_legacy(monkeypatch)
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)  # 当前 scope 摘要不可得 → 确定性
+    monkeypatch.delitem(sys.modules, "hermes_cli.plugins_loader", raising=False)
+    plugin_logger = logging.getLogger("hermes_lark_streaming")
+    level = plugin_logger.level
+    yield
+    plugin_logger.setLevel(level)
+    for name in [n for n in sys.modules if _is_plugin_copy(n)]:
+        del sys.modules[name]
+
+
+def _quiet(monkeypatch: pytest.MonkeyPatch, PA: types.ModuleType) -> None:
+    monkeypatch.setattr(PA, "_prewarm_config", lambda: None)
+    monkeypatch.setattr(PA, "_warn_if_official_feishu_platform_enabled", lambda: None)
+
+
+def test_multi_profile_register_rebinds_to_profile_base(
+    plugin_copy_env, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """导入时只有 A → 之后加载 B → B 的 ctx register 得到 B 基类子类；A 再 register 仍得 A。"""
+    a = _profile_official(monkeypatch, "hermes_plugins.feishu", "A")
+    pkg, PA = _load_plugin_copy(_PLUGIN_SLUG)
+    import_cls = PA.FeishuStreamingAdapter
+    assert import_cls.__bases__ == (a.FeishuAdapter,)  # 导入期绑定 A
+    b = _profile_official(monkeypatch, f"hermes_plugins.feishu__home_{_digest('profile-b')}", "B")
+    _set_bare_owner(monkeypatch, "profile-a")
+    _quiet(monkeypatch, PA)
+
+    ctx_b = _ScopedCtx("profile-b")
+    fb = _register(pkg, PA, ctx_b)
+    assert b.FeishuAdapter in fb.__mro__ and a.FeishuAdapter not in fb.__mro__
+    assert ctx_b.kwargs["check_fn"] is b.feishu_deps_present
+    assert ctx_b.kwargs["setup_fn"] is b.interactive_setup
+    assert ctx_b.kwargs["apply_yaml_config_fn"] is b._apply_yaml_config
+    assert pkg.FeishuStreamingAdapter is fb and PA.FeishuStreamingAdapter is fb  # 根包导出同步
+    sender_b = ctx_b.kwargs["standalone_sender_fn"]
+    assert sender_b is not PA._standalone_send
+    assert asyncio.run(sender_b(SimpleNamespace(), "oc_x", "hi"))[0] == "B"
+
+    ctx_a = _ScopedCtx("profile-a")
+    fa = _register(pkg, PA, ctx_a)
+    assert fa is import_cls
+    assert a.FeishuAdapter in fa.__mro__ and b.FeishuAdapter not in fa.__mro__
+    assert ctx_a.kwargs["check_fn"] is a.feishu_deps_present
+    assert ctx_a.kwargs["standalone_sender_fn"] is PA._standalone_send
+    assert pkg.FeishuStreamingAdapter is fa
+    assert asyncio.run(PA._standalone_send(SimpleNamespace(), "oc_x", "hi"))[0] == "A"
+
+    assert _register(pkg, PA, _ScopedCtx("profile-b")) is fb  # B 再 register：复用同一子类
+
+    # 零参 super() 各自命中自己的基类；旧/导入期类不被改写
+    _assert_class_cells(fb)
+    _assert_class_cells(fa)
+    cfg = SimpleNamespace(extra={}, enabled=True)
+    ia, ib = fa(cfg), fb(cfg)
+    assert (ia.base_tag, ia.init_calls) == ("A", 1)
+    assert (ib.base_tag, ib.init_calls) == ("B", 1)
+    assert asyncio.run(ia.delete_message("oc_1", "om_1")) == ("A", "oc_1", "om_1")
+    assert asyncio.run(ib.delete_message("oc_2", "om_2")) == ("B", "oc_2", "om_2")
+    # 实例级门面函数（表单校验 / 收口）同样按 profile
+    assert PA._facade_attr(ib, "validate_card_action") is b.validate_card_action
+    assert PA._facade_attr(ia, "validate_card_action") is a.validate_card_action
+
+
+def test_multi_profile_falls_back_to_own_module_suffix(
+    plugin_copy_env, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ctx 无 scope 信息：按本插件模块名 ``__home_<digest>`` 后缀选同 profile 的官方包。"""
+    digest_b = _digest("profile-b")
+    a = _profile_official(monkeypatch, "hermes_plugins.feishu", "A")
+    pkg, PA = _load_plugin_copy(f"{_PLUGIN_SLUG}__home_{digest_b}")
+    assert PA.FeishuStreamingAdapter.__bases__ == (a.FeishuAdapter,)  # 错位：导入时只有 A
+    b = _profile_official(monkeypatch, f"hermes_plugins.feishu__home_{digest_b}", "B")
+    _quiet(monkeypatch, PA)
+    fb = _register(pkg, PA, _ScopedCtx())
+    assert b.FeishuAdapter in fb.__mro__ and a.FeishuAdapter not in fb.__mro__
+    assert pkg.FeishuStreamingAdapter is fb
+    inst = fb(SimpleNamespace(extra={}, enabled=True))
+    assert (inst.base_tag, inst.init_calls) == ("B", 1)
+
+
+def test_single_profile_register_stays_noop(
+    plugin_copy_env, monkeypatch: pytest.MonkeyPatch, caplog,
+) -> None:
+    """单 profile：解析结果即导入期绑定 → 类身份/门面/独立发送器/日志均不变。"""
+    a = _profile_official(monkeypatch, "hermes_plugins.feishu", "A")
+    pkg, PA = _load_plugin_copy(_PLUGIN_SLUG)
+    import_cls = PA.FeishuStreamingAdapter
+    _set_bare_owner(monkeypatch, "profile-a")
+    _quiet(monkeypatch, PA)
+    with caplog.at_level(logging.INFO, logger="hermes_lark_streaming"):
+        ctx = _ScopedCtx("profile-a")
+        factory = _register(pkg, PA, ctx)
+    assert factory is import_cls and pkg.FeishuStreamingAdapter is import_cls
+    assert ctx.kwargs["check_fn"] is a.feishu_deps_present
+    assert ctx.kwargs["standalone_sender_fn"] is PA._standalone_send
+    assert PA._MODULE_BY_CLASS == {}
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("rebuilt" in m or "profile-scoped" in m for m in messages), messages

@@ -8,7 +8,8 @@ Covers:
     2.0.34 post-release: [build-system] removed so hermes pm renames virtual
     members uniquely per path copy; explicit [tool.setuptools] packages=[]
     keeps uv's implicit legacy build a no-op instead of attempting flat-layout
-    auto-discovery; the version's single source of truth remains plugin.yaml)
+    auto-discovery; v2.1.0: explicit static [project] version, asserted equal
+    to plugin.yaml and __version__)
   - requires-python aligned with hermes official (">=3.11,<3.15"; hermes
     pyproject comment: "we *only* support 3.14")
 """
@@ -164,19 +165,21 @@ class TestPyprojectVersionContract:
         assert "build-system" not in data
         assert data.get("tool", {}).get("setuptools", {}).get("packages") == []
 
-    def test_dynamic_version_declared(self) -> None:
-        """[project] keeps ``dynamic = ["version"]``.
+    def test_static_version_matches_plugin_yaml(self) -> None:
+        """[project] declares an explicit static version (v2.1.0; no longer dynamic).
 
         uv rejects any [project] table whose version is neither set nor
         dynamic (hermes pm would inject 0.0.0 into its workspace copy).
-        The single source of truth remains plugin.yaml; with no build
-        backend nothing resolves the dynamic value — virtual members
-        accept that.
+        A static version needs no build backend, so the virtual-member
+        setup is unaffected; it must stay in lockstep with plugin.yaml
+        and the runtime ``__version__``.
         """
         import tomllib
 
-        data = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
-        assert data["project"].get("dynamic") == ["version"]
+        project = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))["project"]
+        assert "dynamic" not in project
+        expected = _read_plugin_yaml_version()
+        assert project.get("version") == expected == hermes_lark_streaming.__version__
 
     def test_requires_python_matches_hermes_official(self) -> None:
         """requires-python is frozen to hermes official ">=3.11,<3.15".

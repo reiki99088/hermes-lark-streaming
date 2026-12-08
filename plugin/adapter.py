@@ -1040,7 +1040,7 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         if callable(validate):
             checked = validate(event=event, state=state, label="clarify", ident=clarify_id)
         else:
-            checked = _builtin_attr("validate_card_action")(
+            checked = _facade_attr(self, "validate_card_action")(
                 self, event=event, state=state, label="clarify", ident=clarify_id,
             )
         if checked is None:
@@ -1102,7 +1102,8 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         # v2.1.0：门面模块复用基类解析（官方插件 hermes_plugins.feishu[__home_*].adapter
         # 优先、旧内置 plugins.platforms.feishu.adapter 兜底）；官方插件自身同款用法见
         # hermes-official-plugins feishu/adapter_choice_cards.py:146-150。
-        facade = _get_builtin()
+        # 多 profile：按实例所属类的绑定取本 profile 的门面模块（单 profile 即 _get_builtin()）。
+        facade = _bound_module_for(type(self)) or _get_builtin()
         from ..plugin.clarify_form import build_settled_form_card
 
         card = build_settled_form_card(str(state.get("question") or ""), notice, "grey")
@@ -1291,42 +1292,159 @@ def _upgrade_plain_to_progress(
 
 
 # ── 注册入口 ────────────────────────────────────────────────────────────────
-def _rebuild_class_with_real_base() -> Any:
-    """占位基类兜底路径：hermes 缺席时导入的类，在 register() 时换真实基类.
+# v2.1.0 多 profile 修正：同一进程内各 profile 的官方插件包互相独立
+# （``hermes_plugins.feishu`` / ``hermes_plugins.feishu__home_<digest>``），各有自己的
+# ``FeishuAdapter`` 类与模块级状态。register(ctx) 按当前 profile 重新解析基类，
+# 每个基类各得一个子类（缓存复用、互不覆盖）。单 profile 时解析结果即导入期绑定，
+# 全程 no-op。
+_IMPORT_TIME_CLASS: Any = FeishuStreamingAdapter  # 导入期定义的类：所有重建的方法来源
+_CLASS_BY_BASE: dict[Any, Any] = {}  # 官方/内置 FeishuAdapter → 本插件子类
+_MODULE_BY_CLASS: dict[Any, Any] = {}  # 非默认绑定的子类 → 其基类所在门面模块
 
-    正常生产路径**不会走到这里**：模块导入期的 try 绑定（见模块头注释）在
-    hermes 进程内直接把 ``_FeishuAdapter`` 绑到真实基类，本函数检测到
-    ``__bases__[0]`` 不是占位类时直接原样返回（no-op，身份零变化）。
 
-    兜底路径仅覆盖"导入时基类不可用、register() 时可用"的边缘场景（Hermes 1.0.0
-    下即“本模块导入时官方 feishu 插件尚未加载”），用 ``type()`` 重建。
+def _bound_module_for(cls: Any) -> Any:
+    """``cls``（或其 MRO 上的类）登记过的门面模块；未登记（默认绑定）返回 None."""
+    for klass in getattr(cls, "__mro__", ()):
+        module = _MODULE_BY_CLASS.get(klass)
+        if module is not None:
+            return module
+    return None
+
+
+def _facade_attr(adapter: Any, name: str) -> Any:
+    """实例所属 profile 的门面模块属性；默认绑定走 ``_builtin_attr``（行为不变）."""
+    module = _bound_module_for(type(adapter))
+    return getattr(module, name) if module is not None else _builtin_attr(name)
+
+
+def _own_root_package() -> str:
+    """本插件根包名（加载器给的 ``hermes_plugins.<slug>[__home_<digest>]``）."""
+    suffix = ".plugin.adapter"
+    return __name__[: -len(suffix)] if __name__.endswith(suffix) else __name__
+
+
+def _profile_official_package(ctx: Any) -> str | None:
+    """当前 register 所属 profile 的官方 feishu 包名；无法判定返回 None（沿用默认解析）.
+
+    a) ctx：1.0.0 ``PluginContext._manager.scope_key``（hermes_cli/plugins_context.py
+       ``_register_scoped_provider`` 同款取法）+ 加载器 ``_BARE_MODULE_SCOPE``，与
+       ``_directory_module_name`` 同判定：裸名归属本 scope → 裸名，否则
+       ``__home_<sha256(scope_key)[:12]>``。只读 ``sys.modules`` 中已加载的加载器，不 import。
+    b) 本插件模块名后缀：同一 profile 下本插件与官方插件后缀相同。
+    """
+    import hashlib
+
+    scope_key = getattr(getattr(ctx, "_manager", None), "scope_key", None)
+    if isinstance(scope_key, str) and scope_key:
+        digest = hashlib.sha256(scope_key.encode("utf-8")).hexdigest()[:12]
+        suffixed = f"{_OFFICIAL_PKG_BARE}__home_{digest}"
+        loader = sys.modules.get("hermes_cli.plugins_loader")
+        owners = getattr(loader, "_BARE_MODULE_SCOPE", None)
+        if isinstance(owners, dict):
+            owner = owners.get(_OFFICIAL_PKG_BARE)
+            if owner == scope_key:
+                return _OFFICIAL_PKG_BARE
+            if owner is not None:
+                return suffixed
+        if sys.modules.get(suffixed) is not None:
+            return suffixed
+    root = _own_root_package()
+    if not root.startswith("hermes_plugins."):
+        return None
+    head, sep, tail = root.rpartition("__home_")
+    if sep and head and re.fullmatch(r"[0-9a-f]+", tail):
+        return f"{_OFFICIAL_PKG_BARE}__home_{tail}"
+    return _OFFICIAL_PKG_BARE
+
+
+def _profile_builtin(ctx: Any) -> Any:
+    """当前 profile 的官方门面模块——仅当它**不同于**默认绑定（``_get_builtin()``）时返回.
+
+    同默认 / 无法判定 / 该包未加载 → None（register 走原单 profile 路径，零变化）。
+    只复用 ``sys.modules`` 中已加载的官方包，绝不二次加载。
+    """
+    import importlib
+
+    pkg = _profile_official_package(ctx)
+    if pkg is None or sys.modules.get(pkg) is None:
+        return None
+    try:
+        module = importlib.import_module(pkg + ".adapter")
+        if getattr(module, "FeishuAdapter", None) is None:
+            return None
+    except Exception:  # noqa: BLE001 — 本 profile 包异常：沿用默认解析
+        _logger.debug("feishu-streaming: profile package %s.adapter unusable", pkg, exc_info=True)
+        return None
+    try:
+        default = _get_builtin()
+    except ImportError:
+        default = None
+    return None if module is default else module
+
+
+def _export_class(cls: Any) -> None:
+    """同步本模块与根包 ``__init__`` 对外导出的 ``FeishuStreamingAdapter``."""
+    globals()["FeishuStreamingAdapter"] = cls
+    pkg = sys.modules.get(_own_root_package())
+    if pkg is not None and getattr(pkg, "FeishuStreamingAdapter", cls) is not cls:
+        pkg.FeishuStreamingAdapter = cls
+
+
+def _rebuild_class_with_real_base(module: Any = None) -> Any:
+    """返回绑定在 ``module``（默认 ``_get_builtin()``）的 ``FeishuAdapter`` 上的子类.
+
+    正常生产路径（单 profile）**不重建**：模块导入期的 try 绑定（见模块头注释）在
+    hermes 进程内直接把 ``_FeishuAdapter`` 绑到真实基类，本函数检测到当前类的
+    ``__bases__[0]`` 就是目标基类时直接原样返回（no-op，身份零变化）。
+
+    重建覆盖两类场景，用 ``type()`` 以导入期类为模板生成：
+    ① "导入时基类不可用、register() 时可用"（Hermes 1.0.0 下即“本模块导入时官方
+       feishu 插件尚未加载”，类仍挂占位基类）；
+    ② 多 profile：register(ctx) 解析到的本 profile 基类与当前绑定不同。每个基类的
+       子类缓存于 ``_CLASS_BY_BASE``，各 profile 互不覆盖；模块全局与根包导出指向
+       最近一次 register 的类。
     v2.1.0：重建不再借用旧类的方法函数对象——凡闭包含 ``__class__`` cell 的方法
     都克隆一份，cell 换成指向新类的新 cell（staticmethod/classmethod/property
     同样处理），零参 super() 在新类上身份正确；旧类对象保持原样不被改写。
     """
     import types
 
-    base = _get_builtin().FeishuAdapter
+    explicit = module is not None
+    if module is None:
+        module = _get_builtin()
+    base = module.FeishuAdapter
     cls = FeishuStreamingAdapter
-    if cls.__bases__ and cls.__bases__[0] is _MissingBuiltin:
-        old = cls
-        new_cell = types.CellType()
-        ns = {
-            k: _retarget_class_cell(v, old, new_cell) for k, v in vars(old).items()
-            if k not in ("__dict__", "__weakref__", "__module__", "__qualname__", "__doc__")
-        }
-        cls = type(
-            "FeishuStreamingAdapter", (base,),
-            {"__module__": __name__, "__qualname__": "FeishuStreamingAdapter",
-             "__doc__": old.__doc__, **ns},
-        )
-        new_cell.cell_contents = cls
-        globals()["FeishuStreamingAdapter"] = cls
-        _logger.info(
-            "feishu-streaming: adapter class rebuilt on real base %s.%s at register()",
-            getattr(base, "__module__", "?"), getattr(base, "__qualname__", "?"),
-        )
-    return cls
+    if cls.__bases__ and cls.__bases__[0] is base:
+        _CLASS_BY_BASE.setdefault(base, cls)
+        if explicit:
+            _MODULE_BY_CLASS.setdefault(cls, module)
+        return cls
+    cached = _CLASS_BY_BASE.get(base)
+    if cached is None:
+        old = _IMPORT_TIME_CLASS
+        if old.__bases__ and old.__bases__[0] is base:
+            cached = old
+        else:
+            new_cell = types.CellType()
+            ns = {
+                k: _retarget_class_cell(v, old, new_cell) for k, v in vars(old).items()
+                if k not in ("__dict__", "__weakref__", "__module__", "__qualname__", "__doc__")
+            }
+            cached = type(
+                "FeishuStreamingAdapter", (base,),
+                {"__module__": __name__, "__qualname__": "FeishuStreamingAdapter",
+                 "__doc__": old.__doc__, **ns},
+            )
+            new_cell.cell_contents = cached
+            _logger.info(
+                "feishu-streaming: adapter class rebuilt on real base %s.%s at register()",
+                getattr(base, "__module__", "?"), getattr(base, "__qualname__", "?"),
+            )
+        _CLASS_BY_BASE[base] = cached
+    if explicit:
+        _MODULE_BY_CLASS.setdefault(cached, module)
+    _export_class(cached)
+    return cached
 
 
 def _retarget_class_cell(value: Any, old: type, new_cell: Any) -> Any:
@@ -1400,6 +1518,39 @@ def _env_registration() -> tuple[tuple[Any, ...], tuple[str, str]]:
     return (apply_env,), credentials
 
 
+def _default_adapter_class() -> Any:
+    """默认绑定（``_get_builtin()``）的子类.
+
+    单 profile：即模块全局 ``FeishuStreamingAdapter``。多 profile 下模块全局可能已
+    指向其他 profile 的子类（最近一次 register），此时按默认基类取回缓存子类。
+    """
+    cls = FeishuStreamingAdapter
+    base = getattr(_builtin, "FeishuAdapter", None)
+    if base is not None and isinstance(cls, type) and base not in cls.__mro__:
+        return _CLASS_BY_BASE.get(base, cls)
+    return cls
+
+
+def _standalone_sender_for(module: Any, adapter_cls: Any) -> Any:
+    """非默认 profile 的独立发送器：签名同 ``_standalone_send``，绑定本 profile 门面与子类."""
+
+    async def _profile_standalone_send(
+        pconfig: Any,
+        chat_id: str,
+        message: str,
+        *,
+        thread_id: str | None = None,
+        media_files: list[tuple[str, bool]] | None = None,
+        force_document: bool = False,
+    ) -> Any:
+        return await _standalone_send(
+            pconfig, chat_id, message, thread_id=thread_id, media_files=media_files,
+            force_document=force_document, _binding=(module, adapter_cls),
+        )
+
+    return _profile_standalone_send
+
+
 async def _standalone_send(
     pconfig: Any,
     chat_id: str,
@@ -1408,16 +1559,28 @@ async def _standalone_send(
     thread_id: str | None = None,
     media_files: list[tuple[str, bool]] | None = None,
     force_document: bool = False,
+    _binding: tuple[Any, Any] | None = None,
 ) -> Any:
-    """无常驻网关时仍经本插件卡片层投递，而非绕回内置纯文本适配器。"""
-    if not await asyncio.to_thread(_builtin_attr("_load_lark_oapi")):
-        return _builtin_attr("send_error")(
+    """无常驻网关时仍经本插件卡片层投递，而非绕回内置纯文本适配器。
+
+    ``_binding``（内部用，Hermes 不传）：多 profile 时 ``(门面模块, 子类)``，由
+    ``_standalone_sender_for`` 绑定；缺省走默认绑定（单 profile 行为不变）。
+    """
+    if _binding is not None:
+        facade_module, adapter_cls = _binding
+
+        def attr(name: str) -> Any:
+            return getattr(facade_module, name)
+    else:
+        adapter_cls, attr = _default_adapter_class(), _builtin_attr
+    if not await asyncio.to_thread(attr("_load_lark_oapi")):
+        return attr("send_error")(
             "Feishu dependencies not installed. Run `hermes setup` to install Feishu support."
         )
     try:
-        adapter = FeishuStreamingAdapter(pconfig)
+        adapter = adapter_cls(pconfig)
         adapter._client = adapter._build_lark_client(
-            _builtin_attr("_sdk_domain")(getattr(adapter, "_domain_name", "feishu"))
+            attr("_sdk_domain")(getattr(adapter, "_domain_name", "feishu"))
         )
         metadata = {
             "thread_id": thread_id,
@@ -1427,28 +1590,28 @@ async def _standalone_send(
         if message.strip():
             last_result = await adapter.send(chat_id, message, metadata=metadata)
             if not last_result.success:
-                return _builtin_attr("send_error")(
+                return attr("send_error")(
                     f"Feishu streaming send failed: {last_result.error}"
                 )
         for media_path, is_voice in media_files or []:
             if not os.path.exists(media_path):
-                return _builtin_attr("send_error")(f"Media file not found: {media_path}")
+                return attr("send_error")(f"Media file not found: {media_path}")
             ext = os.path.splitext(media_path)[1].lower()
-            if ext in _builtin_attr("_MIGRATION_IMAGE_EXTS"):
+            if ext in attr("_MIGRATION_IMAGE_EXTS"):
                 sender = adapter.send_image_file
-            elif ext in _builtin_attr("_MIGRATION_VIDEO_EXTS"):
+            elif ext in attr("_MIGRATION_VIDEO_EXTS"):
                 sender = adapter.send_video
-            elif ext in _builtin_attr("_MIGRATION_AUDIO_EXTS"):
+            elif ext in attr("_MIGRATION_AUDIO_EXTS"):
                 sender = adapter.send_voice
             else:
                 sender = adapter.send_document
             last_result = await sender(chat_id, media_path, metadata=metadata)
             if not last_result.success:
-                return _builtin_attr("send_error")(
+                return attr("send_error")(
                     f"Feishu streaming media send failed: {last_result.error}"
                 )
         if last_result is None:
-            return _builtin_attr("send_error")(
+            return attr("send_error")(
                 "No deliverable text or media remained after processing MEDIA tags"
             )
         return {
@@ -1458,11 +1621,11 @@ async def _standalone_send(
             "message_id": last_result.message_id,
         }
     except Exception as exc:
-        redactor = _builtin_attr("describe_proxy_error")
-        proxy_args = _builtin_attr("env_proxy_for_redaction")(
-            *_builtin_attr("_ONBOARD_OPEN_URLS").values()
+        redactor = attr("describe_proxy_error")
+        proxy_args = attr("env_proxy_for_redaction")(
+            *attr("_ONBOARD_OPEN_URLS").values()
         )
-        return _builtin_attr("send_error")(
+        return attr("send_error")(
             f"Feishu streaming send failed: {redactor(exc, proxy_args) or exc}"
         )
 
@@ -1482,14 +1645,31 @@ def register(ctx: Any) -> None:
                 f"and no built-in Feishu adapter exists in this Hermes. {_INSTALL_GUIDE}\n"
                 f"Original error:\n{exc}"
             ) from exc
+    # v2.1.0 多 profile：按当前 profile 重新解析官方基类；与默认绑定相同时 profile_module
+    # 为 None，走原单 profile 路径（导入期绑定 no-op、门面 _builtin_attr、_standalone_send）。
+    profile_module = _profile_builtin(ctx)
     try:
-        adapter_cls = _rebuild_class_with_real_base()
+        if profile_module is None:
+            adapter_cls = _rebuild_class_with_real_base()
+        else:
+            adapter_cls = _rebuild_class_with_real_base(profile_module)
     except ImportError as exc:
         raise RuntimeError(
             "feishu-streaming: cannot register — Feishu base adapter (FeishuAdapter) unavailable. "
             f"{_INSTALL_GUIDE}\nOriginal error:\n{exc}"
         ) from exc
-    if official_enabled or _base_is_official():
+    if profile_module is None:
+        facade_attr, standalone_sender = _builtin_attr, _standalone_send
+    else:
+        def facade_attr(name: str) -> Any:
+            return getattr(profile_module, name)
+
+        standalone_sender = _standalone_sender_for(profile_module, adapter_cls)
+        _logger.info(
+            "feishu-streaming: profile-scoped base adapter %s (profile package differs from default)",
+            getattr(profile_module, "__name__", "?"),
+        )
+    if official_enabled or _base_is_official(profile_module):
         _warn_if_official_feishu_platform_enabled()
     _prewarm_config()
     # v2.0.9 P2-9 可观测性：网关默认日志级别 WARNING 会吞掉插件 INFO 生命周期
@@ -1503,10 +1683,10 @@ def register(ctx: Any) -> None:
         name=PLATFORM_NAME,
         label=adapter_cls.PLATFORM_LABEL,
         adapter_factory=adapter_cls,
-        check_fn=_builtin_attr("feishu_deps_present"),
-        ensure_deps_fn=_builtin_attr("check_feishu_requirements"),
-        is_connected=_builtin_attr("_is_connected"),
-        validate_config=_builtin_attr("_is_connected"),
+        check_fn=facade_attr("feishu_deps_present"),
+        ensure_deps_fn=facade_attr("check_feishu_requirements"),
+        is_connected=facade_attr("_is_connected"),
+        validate_config=facade_attr("_is_connected"),
         required_env=["FEISHU_APP_ID", "FEISHU_APP_SECRET"],
         # v2.1.0：1.0.0 官方插件的 check_feishu_requirements 只报告不安装（飞书依赖随
         # `hermes plugins install feishu` 安装，official feishu/register.py:_INSTALL_HINT），
@@ -1515,12 +1695,12 @@ def register(ctx: Any) -> None:
             "Run `hermes setup` (Hermes ≤0.23.5) or `hermes plugins install feishu` "
             "(Hermes ≥0.23.6) to install Feishu support."
         ),
-        setup_fn=_builtin_attr("interactive_setup"),
-        apply_yaml_config_fn=_builtin_attr("_apply_yaml_config"),
+        setup_fn=facade_attr("interactive_setup"),
+        apply_yaml_config_fn=facade_attr("_apply_yaml_config"),
         allowed_users_env="FEISHU_ALLOWED_USERS",
         allow_all_env="FEISHU_ALLOW_ALL_USERS",
         cron_deliver_env_var="FEISHU_HOME_CHANNEL",
-        standalone_sender_fn=_standalone_send,
+        standalone_sender_fn=standalone_sender,
         max_message_length=8000,
         emoji="🪽",
         allow_update_command=True,
@@ -1555,10 +1735,10 @@ def _ctx_has_official_plugin(ctx: Any) -> bool | None:
         return None
 
 
-def _base_is_official() -> bool:
+def _base_is_official(module: Any = None) -> bool:
     """当前解析到的基类模块是否来自官方 feishu 插件（hermes_plugins.feishu[__home_*].adapter）."""
     try:
-        name = str(getattr(_get_builtin(), "__name__", "") or "")
+        name = str(getattr(module if module is not None else _get_builtin(), "__name__", "") or "")
     except Exception:  # noqa: BLE001
         return False
     return bool(_OFFICIAL_PKG_RE.match(name.rpartition(".")[0]))
