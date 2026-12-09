@@ -207,6 +207,50 @@ def _message_kind(event: Any) -> str:
         return "command"
     return "message"
 
+
+def _steer_buffer(agent: Any) -> str | None:
+    """v2.2.0 第 2 轮（审计 #7）：运行中 agent 的 steer 注入缓冲（宿主 interrupt_control
+    ``_pending_steer``，steer() 追加、agent 在工具批次后取走）；读不到 → None（不做识别）."""
+    try:
+        if not hasattr(agent, "_pending_steer") and "_pending_steer_parts" not in vars(agent):
+            return None
+        return str(getattr(agent, "_pending_steer", None) or "")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _steer_admits(added: str, mid: str, text: str) -> bool:
+    """v2.2.0 第 2 轮（审计 #7）：steer 缓冲新增部分是否确为本条消息.
+
+    宿主注入文本带 origin JSON（``"message_id": "<id>"``）——按 JSON 键值精确匹配本消息 id；
+    新增部分里只要出现 ``"message_id"`` 键（含 redact_pii 散列后的 id）就只认 id，不再用正文
+    （避免并发 steer 的另一条消息正文恰好包含本条短文本而误记）。仅当新增部分完全没有
+    origin（旧宿主）时，才认「新增部分逐行之一归一化后等于本条正文（可带 [发送者] 标签）」.
+    """
+    if not added:
+        return False
+    if '"message_id"' in added:
+        return bool(mid) and f'"message_id": {json.dumps(mid, ensure_ascii=True)}' in added
+    norm_text = " ".join(text.split())
+    if not norm_text:
+        return False
+    if " ".join(added.split()) == norm_text:
+        return True
+    for line in added.split("\n"):
+        norm_line = " ".join(line.split())
+        if norm_line == norm_text or (norm_line.startswith("[") and norm_line.endswith("] " + norm_text)):
+            return True
+    return False
+
+
+def _kw_supported(fn: Any, name: str) -> bool:
+    """v2.2.0 第 2 轮：可调用对象是否接受关键字参数 ``name``（兼容旧 composer 替身）."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
 _ACTIVE_ADAPTERS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
@@ -345,6 +389,7 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
             config=self._card_config,
             model_resolver=self._resolve_session_model,
             thread_resolver=self._thread_for_anchor,
+            native_sender=self._native_text_send,
         )
         # 不再注册 reasoning 隐藏流 / 工具耗时等增强钩子——
         # 本插件定位与内置飞书平台一致：仅做消息→卡片封装。
@@ -485,7 +530,201 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
                         self._session_keys.pop(k, None)
         except Exception:  # noqa: BLE001 — 页脚装饰数据，尽力而为
             _logger.debug("feishu-streaming: session key capture skipped", exc_info=True)
+        # v2.2.0 第 2 轮（审计 #2）：入站消息 id → 宿主 session key 登记（出站帧按
+        # 锚点定位会话槽位，同群并发会话不串卡）。
+        host_sk = self._host_session_key(event)
+        try:
+            if chat_id and host_sk is not None:
+                self._composer.note_inbound(chat_id, mid, host_sk)
+        except Exception:  # noqa: BLE001 — 路由登记尽力而为
+            _logger.debug("feishu-streaming: inbound session note skipped", exc_info=True)
+        # v2.2.0 插话识别（第 2 轮审计 #7 重写）：入站前对宿主运行中回合拍快照，
+        # 基类管线（含同步忙时分流）返回后只认明确的 steer/redirect 接纳证据。
+        probe = self._interjection_probe(event, chat_id, host_sk)
         await super()._handle_message_with_guards(event)
+        if probe is not None:
+            await self._note_interjection_if_folded(event, chat_id, mid, probe)
+
+    def _host_session_key(self, event: Any) -> str | None:
+        """v2.2.0 第 2 轮（审计 #2）：宿主会话键（一轮一卡的会话分道绑定键）.
+
+        优先宿主适配器自身的 ``_event_session_key``——它按本平台配置读
+        group_sessions_per_user / thread_sessions_per_user，与宿主会话划分、
+        忙时分流同一事实源；兼容层 build_session_key 只用默认参数，同群按话题/
+        用户分会话的配置下会把不同会话并成一道，仅作回退。取不到 → None。
+        """
+        try:
+            fn = getattr(self, "_event_session_key", None)
+            if callable(fn):
+                sk = fn(event)
+                if sk:
+                    return str(sk)
+        except Exception:  # noqa: BLE001 — 宿主私有表面跨版本防御
+            _logger.debug("feishu-streaming: host session key failed", exc_info=True)
+        try:
+            from ..compat import build_session_key
+
+            sk = build_session_key(event.source)
+            return str(sk) if sk else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _interjection_probe(self, event: Any, chat_id: str, session_key: str | None) -> dict | None:
+        """v2.2.0 第 2 轮（审计 #7）：入站前对宿主运行中回合拍快照（插话判定基线）.
+
+        只在「本会话宿主忙（_active_sessions 有守卫）+ 宿主会话状态可读 + 有
+        运行中 agent」时返回快照；宿主私有表面一律 getattr 防御，任一缺失即
+        不做插话识别（宁可漏记，不可误记）。
+        """
+        try:
+            if not chat_id or session_key is None or _message_kind(event) == "command":
+                return None
+            active = getattr(self, "_active_sessions", None)
+            if active is None or session_key not in active:
+                return None
+            runner = getattr(self, "gateway_runner", None)
+            peek = getattr(runner, "_peek_session_state", None)
+            if not callable(peek):
+                return None
+            turn = getattr(peek(session_key), "turn", None)
+            agent = getattr(turn, "agent", None)
+            opener = getattr(turn, "event", None)
+            if agent is None or opener is None:
+                return None
+            running_fn = getattr(turn, "running_event", None)
+            running = running_fn() if callable(running_fn) else opener
+            return {
+                "sk": session_key, "runner": runner, "turn": turn, "agent": agent,
+                "opener": opener,
+                "running_mid": str(getattr(running or opener, "message_id", "") or ""),
+                "override": getattr(opener, "reply_anchor_override", None),
+                "steer": _steer_buffer(agent),
+            }
+        except Exception:  # noqa: BLE001 — 插话识别尽力而为
+            _logger.debug("feishu-streaming: interjection probe skipped", exc_info=True)
+            return None
+
+    async def _note_interjection_if_folded(
+        self, event: Any, chat_id: str, mid: str, probe: dict,
+    ) -> None:
+        """v2.2.0 第 2 轮（审计 #7）：只认明确的 steer/redirect 接纳证据记插话行.
+
+        宿主接纳插话只有两条路（run_busy._resolve_busy_steer_or_redirect）：
+        - redirect（interrupt 模式改道）：_redirect_active_turn 把运行中回合的
+          开场事件 reply_anchor_override 改成本消息锚点——快照前后由「非本锚」
+          变为「本锚」即确证；
+        - steer：agent.steer() 把注入文本追加进 agent 的 steer 缓冲
+          （_pending_steer；宿主 _steer_text_with_origin 注入文本带本消息
+          message_id 与原文）——快照后新增部分的 origin JSON 精确含本消息 id
+          即确证（无 origin 的旧宿主才退到正文全等，见 _steer_admits）。
+          注意不用 _turn_user_intervened：interrupt()（interrupt_control:201）
+          同样置位，普通打断（排队为下一回合）会被误判。
+        另须同时满足：宿主仍是同一运行中回合（turn/agent/开场事件同一对象、
+        运行事件 id 未变）、本会话待处理槽为空且本消息不在持久 FIFO（排队 =
+        下一回合）、composer 活跃卡正属于该运行中回合。授权拒绝/控制回复/文本
+        防抖（稍后才分流）/持久 FIFO/普通打断都拿不到上述证据 → 不记。
+        agent 在分流返回前就把 steer 缓冲取走（竞态）→ 漏记（可接受）。
+        """
+        try:
+            runner = probe["runner"]
+            sk = probe["sk"]
+            turn = getattr(runner._peek_session_state(sk), "turn", None)
+            if (turn is not probe["turn"] or getattr(turn, "agent", None) is not probe["agent"]
+                    or getattr(turn, "event", None) is not probe["opener"]):
+                return
+            running_fn = getattr(turn, "running_event", None)
+            running = running_fn() if callable(running_fn) else probe["opener"]
+            if str(getattr(running or probe["opener"], "message_id", "") or "") != probe["running_mid"]:
+                return
+            pending = getattr(self, "_pending_messages", None)
+            if pending is not None and sk in pending:
+                return  # 待处理槽有本会话排队消息：无法排除本条被排队
+            fifo_fn = getattr(runner, "_overflow_queue", None)
+            if callable(fifo_fn):
+                try:
+                    fifo = fifo_fn(sk)
+                    if fifo is not None and any(item is event for item in list(fifo)):
+                        return
+                except Exception:  # noqa: BLE001 — FIFO 不可读 → 无法排除排队，不记
+                    return
+            opener = probe["opener"]
+            text = str(getattr(event, "text", "") or "")
+            redirected = (probe["override"] != mid
+                          and str(getattr(opener, "reply_anchor_override", "") or "") == mid)
+            steered = False
+            before, after = probe["steer"], _steer_buffer(probe["agent"])
+            if before is not None and after is not None and after.startswith(before) and len(after) > len(before):
+                steered = _steer_admits(after[len(before):], mid, text)
+            if not (redirected or steered):
+                return
+            await self._composer.note_interjection(
+                chat_id, text, message_id=mid, session_key=sk, turn_anchor=probe["running_mid"])
+        except Exception:  # noqa: BLE001 — 插话记录纯装饰，失败不影响入站管线
+            _logger.debug("feishu-streaming: interjection note skipped", exc_info=True)
+
+    async def _native_text_send(
+        self, chat_id: str, text: str, *, reply_to: str | None = None, thread_id: str | None = None,
+    ) -> Any:
+        """v2.2.0 第 2 轮（审计 #1/#4）：composer 收口路径的原生文本投递（内置飞书 send）."""
+        metadata = {"thread_id": thread_id} if thread_id else None
+        return await super().send(chat_id, text, reply_to=reply_to, metadata=metadata)
+
+    # ── v2.2.0 宿主回合钩子：一轮一卡的回合起点/终点 ─────────────────────
+    async def on_processing_start(self, event: Any) -> None:
+        """宿主回合起点：先保留基类语义（官方飞书处理中表情），再登记回合.
+
+        composer.begin_turn：同会话旧卡未封口 → turn boundary seal；并启用本
+        会话「段尾不封卡、回合终点封卡」语义。
+        """
+        base = getattr(super(), "on_processing_start", None)
+        try:
+            if base is not None:
+                await base(event)
+        finally:
+            try:
+                source = getattr(event, "source", None)
+                chat_id = str(getattr(source, "chat_id", "") or "")
+                if chat_id:
+                    # v2.2.0 第 2 轮（审计 #2）：回合绑定宿主会话键 + 话题（会话分道）。
+                    await self._composer.begin_turn(
+                        chat_id, str(getattr(event, "message_id", "") or ""),
+                        session_key=self._host_session_key(event),
+                        thread_id=str(getattr(source, "thread_id", "") or "") or None)
+            except Exception:  # noqa: BLE001 — 回合登记失败维持旧语义（finalize 即封卡）
+                _logger.warning("feishu-streaming: begin_turn failed", exc_info=True)
+
+    async def on_processing_complete(self, event: Any, outcome: Any) -> None:
+        """宿主回合终点（终值投递后；成功/失败/取消三分支）：先基类，再封卡."""
+        base = getattr(super(), "on_processing_complete", None)
+        try:
+            if base is not None:
+                await base(event, outcome)  # super().on_processing_complete：保留宿主原语义
+        finally:
+            try:
+                chat_id = str(getattr(getattr(event, "source", None), "chat_id", "") or "")
+                if chat_id:
+                    await self._composer.end_turn(
+                        chat_id, str(getattr(event, "message_id", "") or ""), outcome,
+                        session_key=self._host_session_key(event))
+            except Exception:  # noqa: BLE001 — 封卡失败由看门狗/GC 兜底收口
+                _logger.warning("feishu-streaming: end_turn failed", exc_info=True)
+
+    async def send_final_ledgered(self, event: Any, *args: Any, **kwargs: Any) -> Any:
+        """v2.2.0 第 3 轮（审计 B）：终值投递携带宿主回合身份进投递层.
+
+        宿主 base.py _send_final_text → send_final_ledgered(event, …) → send()；
+        排队链的外层终值以链首 event 投递，但 run_turn.py:222 已把
+        ``event.ledger_message_id`` 置为终端回合的入站消息 id。投递期间经
+        contextvar 交给 composer（_late_final 只对同一回合已展示正文去重）。
+        """
+        from ..composer.engine import HOST_FINAL_TURN_ID
+
+        ident = str(getattr(event, "ledger_message_id", None) or getattr(event, "message_id", None) or "").strip()
+        token = HOST_FINAL_TURN_ID.set(ident or None)
+        try:
+            return await super().send_final_ledgered(event, *args, **kwargs)
+        finally:
+            HOST_FINAL_TURN_ID.reset(token)
 
     def _resolve_session_model(self, chat_id: str) -> str | None:
         """v2.0.31：页脚 model 字段取会话实际模型（/model override 优先）.
@@ -544,6 +783,9 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         # 回合建卡 _create_card 只认 reply_to 槽位 —— 从 metadata 回退出来，才能以引用发表卡片。
         if not (reply_to or "").strip() and isinstance(metadata, dict):
             reply_to = str(metadata.get("reply_to_message_id") or "").strip() or None
+        # v2.2.0 第 2 轮（审计 #2）：显式锚才可作会话归属证据；下方「最近入站锚」
+        # 回退只用于建卡引用，不参与同群多会话的槽位定位。
+        anchor_explicit = bool((reply_to or "").strip())
         # 【入站锚回退】进度/流式通道实测无锚（anchor-trace 17:52:55 实锤）：
         # 仅当 send 无显式锚、且 metadata 为空（回合内帧，非 cron/notify 投递）
         # 时回退最近入站用户消息 ID——与内置飞书"回复触发消息"同语义。
@@ -573,7 +815,11 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
                 chat_id, content, reply_to=reply_to, metadata=_strip_internal(metadata),
             )
         try:
-            result = await self._composer.handle_send(chat_id, content, reply_to, metadata, cls)
+            route_kw: dict[str, Any] = {}
+            if not anchor_explicit and _kw_supported(self._composer.handle_send, "anchor_explicit"):
+                route_kw["anchor_explicit"] = False
+            result = await self._composer.handle_send(
+                chat_id, content, reply_to, metadata, cls, **route_kw)
         except Exception:
             _logger.warning("feishu-streaming: composer send failed — native fallback", exc_info=True)
             result = None
@@ -878,7 +1124,8 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
             # composer 注册表（远端删除本身照常执行）。
             st = self._composer.state_by_message(message_id)
             if st is not None and st.card_message_id == message_id:
-                self._composer.forget(chat_id)
+                # v2.2.0 第 2 轮：按槽位回收（同群并发会话分道，st.chat_id 即槽位）。
+                self._composer.forget(st.chat_id)
         except Exception:
             _logger.debug("feishu-streaming: delete state cleanup failed", exc_info=True)
         return await super().delete_message(chat_id, message_id)
@@ -974,7 +1221,11 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         try:
             composer = getattr(self, "_composer", None)
             if composer is not None:
-                await composer.suspend_for_clarify(chat_id, question)
+                if _kw_supported(composer.suspend_for_clarify, "session_key"):
+                    await composer.suspend_for_clarify(
+                        chat_id, question, session_key=session_key, metadata=metadata)
+                else:
+                    await composer.suspend_for_clarify(chat_id, question)
         except Exception:
             _logger.debug(
                 "feishu-streaming: clarify suspend skipped chat=%s", chat_id, exc_info=True)

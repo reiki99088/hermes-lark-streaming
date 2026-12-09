@@ -20,7 +20,7 @@ name = "hermes-lark-streaming"
 # stays the runtime source (__init__.py parses it into __version__); keep this
 # value in lockstep with it (tests/test_version.py asserts
 # pyproject == plugin.yaml == __version__).
-version = "2.1.0"
+version = "2.2.0"
 description = "Feishu/Lark CardKit v2.0 streaming cards for Hermes Agent — plugin edition"
 readme = "README.md"
 license = {text = "MIT"}

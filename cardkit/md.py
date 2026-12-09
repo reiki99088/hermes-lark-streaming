@@ -34,6 +34,8 @@ __all__ = [
     "_split_long_text",
     "_strip_invalid_image_keys",
     "optimize_markdown_style",
+    "open_fence_closer",
+    "split_markdown_for_budget",
 ]
 
 def _find_tables_outside_code_blocks(text: str) -> list[tuple[int, int, str]]:
@@ -206,3 +208,151 @@ def _split_long_text(text: str, limit: int = _MAX_CHUNK_CHARS) -> list[str]:
         chunks.append(text[:chosen])
         text = text[chosen:].lstrip("\n")
     return chunks
+
+
+
+
+# ── v2.2.0 续卡切分（第 2 轮审计 #6 重写）────────────────────────────────────
+# 与 cron/oneshot 的 _split_long_text 完全独立（既有 _fence_balanced 正则只认
+# 串首围栏、只数反引号——按管理员决定保持原样不动，避免影响 cron 卡）。
+# 续卡切分要求：① 围栏按 CommonMark 语义识别（``` 与 ~~~ 两种字符、开栏
+# 长度 ≥3、闭栏须同字符且长度 ≥ 开栏、闭栏行除空白外无其他内容）；② 表格
+# 按行识别（围栏外、连续表格行之间不切）；③ 切点只落在行首，head/rest 原样
+# 保留分隔符（head + rest == 原文，逐字符无损）；④ 找不到安全切点即返回
+# ("", text)，绝不退回围栏/表格内部的硬切——由调用方走保留原文的降级路径。
+_RE_MD_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_RE_MD_TABLE_DELIM = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$")
+_RE_MD_HEADING = re.compile(r"^ {0,3}#{1,6}(\s|$)")
+
+
+def _md_line_flags(lines: list[str]) -> tuple[list[bool], list[bool]]:
+    """逐行标注：(行后是否处于围栏内, 是否表格行)。围栏内的行不判表格。"""
+    after_in_fence: list[bool] = []
+    in_fence: list[bool] = []
+    fence_char = ""
+    fence_len = 0
+    for ln in lines:
+        inside = bool(fence_char)
+        in_fence.append(inside)
+        if not fence_char:
+            m = _RE_MD_FENCE_OPEN.match(ln)
+            # 反引号围栏的 info string 不得含反引号（CommonMark）
+            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+        else:
+            stripped = ln.strip()
+            if (len(ln) - len(ln.lstrip(" ")) <= 3 and stripped
+                    and set(stripped) == {fence_char} and len(stripped) >= fence_len):
+                fence_char = ""
+                fence_len = 0
+        after_in_fence.append(bool(fence_char))
+    table = [False] * len(lines)
+    for i, ln in enumerate(lines):
+        if in_fence[i] or not ln.strip():
+            continue
+        if _RE_MD_TABLE_DELIM.match(ln) and "-" in ln:
+            table[i] = True
+            # 表头行（分隔行的上一行，可无前导竖线）
+            if i > 0 and not in_fence[i - 1] and "|" in lines[i - 1]:
+                table[i - 1] = True
+        elif ln.lstrip().startswith("|"):
+            table[i] = True
+    # 已识别表格之后紧邻的含竖线行（无前导竖线的数据行）同属表格
+    for i in range(1, len(lines)):
+        if (table[i - 1] and not table[i] and not in_fence[i]
+                and lines[i].strip() and "|" in lines[i]):
+            table[i] = True
+    return after_in_fence, table
+
+
+def _md_safe_cuts(text: str) -> list[tuple[int, int]]:
+    """全部安全切点 ``[(pos, rank)]``（升序；head = text[:pos]）.
+
+    pos 恒为某行行首（前一行的换行符之后）；rank：2 = 段落边界（前一行为
+    空行）、1 = 标题行之前、0 = 普通换行。围栏内、表格两行之间的位置不入选。
+    """
+    lines = text.split("\n")
+    after_in_fence, table = _md_line_flags(lines)
+    cuts: list[tuple[int, int]] = []
+    pos = 0
+    for i in range(len(lines) - 1):
+        pos += len(lines[i]) + 1
+        if after_in_fence[i]:
+            continue
+        if table[i] and table[i + 1]:
+            continue
+        if not lines[i].strip():
+            rank = 2
+        elif _RE_MD_HEADING.match(lines[i + 1]):
+            rank = 1
+        else:
+            rank = 0
+        if 0 < pos < len(text):
+            cuts.append((pos, rank))
+    return cuts
+
+
+def split_markdown_for_budget(text: str, max_bytes: int, measure) -> tuple[str, str]:
+    """v2.2.0 续卡切分：返回 ``(head, rest)``，``head + rest == text``，``measure(head) <= max_bytes``.
+
+    ``measure`` 由调用方给出（engine 传「卫生化视图的 JSON 字节数」——标题降级/
+    表格降级会让视图比原文略长，按视图口径测量才不会超卡）。在全部安全切点
+    （_md_safe_cuts）中二分出最远的达标切点，再在其 60% 位置以内优先选段落
+    边界、其次标题行前。找不到非空且达标的安全首块（如单个超预算代码块/表格
+    开头）时返回 ``("", text)``——调用方须走保留原文的降级路径。永不抛异常。
+    """
+    try:
+        if not text:
+            return "", ""
+        if measure(text) <= max_bytes:
+            return text, ""
+        if max_bytes <= 0:
+            return "", text
+        cuts = [c for c in _md_safe_cuts(text) if text[: c[0]].strip()]
+        lo, hi, best = 0, len(cuts) - 1, -1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if measure(text[: cuts[mid][0]]) <= max_bytes:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best < 0:
+            return "", text
+        floor = int(cuts[best][0] * 0.6)
+        for want in (2, 1):
+            for j in range(best, -1, -1):
+                pos, rank = cuts[j]
+                if pos < floor:
+                    break
+                if rank >= want and measure(text[:pos]) <= max_bytes:
+                    return text[:pos], text[pos:]
+        pos = cuts[best][0]
+        return text[:pos], text[pos:]
+    except Exception:  # noqa: BLE001 — 切分失败按「不可切」处理（调用方走降级）
+        _logger.debug("split_markdown_for_budget failed", exc_info=True)
+    return "", text
+
+
+def open_fence_closer(text: str) -> str:
+    """v2.2.0 第 2 轮：``text`` 结束于未闭合围栏内时返回补闭栏串（含前导换行），否则 ""."""
+    try:
+        lines = text.split("\n")
+        after_in_fence, _table = _md_line_flags(lines)
+        if not after_in_fence or not after_in_fence[-1]:
+            return ""
+        fence_char, fence_len = "", 0
+        for ln in lines:  # 复算最后一个未闭合开栏的字符与长度
+            if not fence_char:
+                m = _RE_MD_FENCE_OPEN.match(ln)
+                if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                    fence_char, fence_len = m.group(1)[0], len(m.group(1))
+            else:
+                stripped = ln.strip()
+                if (len(ln) - len(ln.lstrip(" ")) <= 3 and stripped
+                        and set(stripped) == {fence_char} and len(stripped) >= fence_len):
+                    fence_char, fence_len = "", 0
+        return f"\n{fence_char * fence_len}" if fence_char else ""
+    except Exception:  # noqa: BLE001
+        return ""

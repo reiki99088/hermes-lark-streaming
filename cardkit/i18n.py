@@ -55,6 +55,23 @@ _T: dict[str, tuple[str, str]] = {
     # emoji ⏸ 与 hermes 边界占位（💬 Waiting for your choice...）刻意区分：
     # 面板行语法（classify._is_progress_frame_text）把 💬 行归思考块，⏸ 不冲突。
     "clarify_wait": ("⏸ Waiting for your choice...", "⏸ 等待你的选择…"),
+    # v2.2.0（一轮一卡）：回合进行中用户插话（宿主 steer/redirect 并入当前回合）
+    # 记一行面板；💬 前缀归思考块（面板行语法），措辞以中文为准（engine 取 zh）。
+    "interjection": ("💬 Admin interjection: {}", "💬 管理员插话：{}"),
+    # v2.2.0：续卡标注（整卡超 29,000 字节按段落切出续卡，正文首行）。
+    "continued": ("(cont. {})", "（续 {}）"),
+    # v2.2.0：回合终点无任何正文与说明时的兜底正文（正文不得为空）。
+    "turn_cancelled": ("⏹ Cancelled", "⏹ 已取消"),
+    "turn_failed": ("⚠️ Failed", "⚠️ 处理失败"),
+    "turn_no_reply": ("✅ Done", "✅ 已完成"),
+    # v2.2.0 第 2 轮（审计 #4/#5）：正文超出单卡上限时的卡片预览说明行。
+    # body_preview：回合进行中、正文用途未定（可能只是工具前说明）——全文保留，
+    # 回合结束确认为结论后按续卡完整展示；body_overflow：无法安全切分，全文
+    # 已另以原生消息发送（内容永不丢）。
+    "body_preview": ("… (long reply — full text shown when the turn completes)",
+                     "…（内容较长，回合结束后完整展示）"),
+    "body_overflow": ("… (too long for one card — full text sent as a separate message)",
+                      "…（正文超出单卡上限，完整内容已另以消息发送）"),
 }
 
 def _i18n(en: str, zh: str) -> dict[str, str]:

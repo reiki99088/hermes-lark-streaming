@@ -1,5 +1,71 @@
 # 更新日志
 
+## v2.2.0（2026-12-10；一轮对话固定一张卡）
+
+> 背景：生产日志 2026-12-10 00:25–00:26（私聊）一轮任务开了 5 张卡，每张 answer_len 30–75 字，正是助手每次调工具前的一句开场说明。根因：宿主 `gateway/stream_consumer.py::_push_update` 在每个工具边界 `_send_or_edit(finalize=True, is_turn_final=False)`，edit 通道落到适配器 `edit_message(finalize=True)`——`is_turn_final` 不下发；未发过的短段甚至以 `send(notify=True)` 首发（与 `_send_final_text` 的回合终值同形）。插件见 finalize 即 `_finalize` 封卡，下一段 `send()` 无活跃卡 → 新建卡。
+
+| 类型 | 问题/功能 | 原因 | 修复/说明 |
+|---|---|---|---|
+| 行为变更 | 段落边界不封卡 | 适配器层无法从帧本身区分「工具边界段尾」与「回合终值」 | 宿主回合进行中（见下行判据），`handle_edit(finalize=True)` 与 CH_FINAL `send` 只**收口本段**（`_segment_update`），卡保持流式；段文本在下一次活动（工具行/说明行/新段/插话/clarify）时作「💬 说明」行入折叠面板（时序在其后的工具行之前；relay 中继的同文 💬 回声去重） |
+| 行为变更 | 运行中正文 = 最近一段说明 | — | 新段开始时上一段只留面板、正文换成本段；回合结束时正文即最终结论，此前的中间说明不在正文重复。最后一段若已因后续活动入面板，封卡时从面板移除（只留正文） |
+| 行为变更 | 回合终点才封卡 | 可靠终点只有宿主回合钩子：`base.py::_process_message_in_task` 在 `_send_final_text` 与流式消费者收尾**之后**调 `on_processing_complete`（成功/失败/取消三分支都调）；排队/打断的后续回合由 `run_turn._run_agent_queued_followup` 以同一对钩子包夹 | 适配器覆写 `on_processing_start` / `on_processing_complete`（均先 `await` 基类保留官方飞书处理中表情语义，再 `try/finally` 委托 composer）。`begin_turn` 登记回合并启用新语义；`end_turn` 封卡。**仅在观测到起点钩子的会话启用**；未接钩子的宿主/直调维持旧语义（finalize 即封卡），存量行为与测试零变化 |
+| 行为变更 | 无最终文本的回合 | 取消/失败/空回复 | 正文用最后一段说明（从面板移出作正文）> 最后一条 💬 行 > 结局文案（`⏹ 已取消` / `⚠️ 处理失败` / `✅ 已完成`），正文不得为空 |
+| 行为变更 | 新回合与插话 | 宿主忙时分流（`run_busy`）：queue / interrupt 打断 → 消息停在 `_pending_messages[session_key]` → 后续回合（起点钩子）；steer 注入 / interrupt 模式 `redirect` 改道 → 并入当前回合，无起点钩子 | 新回合起点钩子到达而旧卡未封（回合锚不同）→「turn boundary seal」：旧卡带已有内容封口，新回合首帧另起新卡并引用新消息。忙时入站消息（`_handle_message_with_guards` 前后探测：会话在 `_active_sessions` 且有活跃卡、非命令）在宿主分流后**未进待处理槽** → 判为插话，面板追加「💬 管理员插话：<前 80 字>」（第 2 轮 #7 改为只认宿主明确的 steer/redirect 接纳证据） |
+| 行为变更 | 宿主溢出切分识别 | 官方飞书 `MAX_MESSAGE_LENGTH=8000`，超长回答被流式消费者切成「finalize 前段 + 新消息续段」 | 段尾收口后无任何面板活动即紧跟新消息、且前段 ≥ `_OVERFLOW_HEAD_MIN_CHARS`（3000）→ 拼接进正文（不入面板）；新消息文本延续当前正文（终值全量重投）→ 整体替换（第 2 轮 #8 收紧：见下表） |
+| 新增 | 续卡（一轮唯一允许多卡的情况） | 飞书单卡 ~30KB 硬限 | 正文使整卡超过 `_CARD_HARD_BYTE_LIMIT`（**29,000 字节**，管理员指定；第 2 轮起按实际页脚 + 定稿面板实测，见下）时，`_ensure_body_fits` 按段落/换行边界（`split_markdown_for_budget`，第 2 轮重写，不在代码块/表格中间）切分：当前卡写到切点后无页脚封口，自动发续卡（同锚引用、正文首行「（续 2）」「（续 3）」…、不带完整面板——只承载续开后新到的行），页脚只在最后一张卡。宿主仍按首卡消息 id 编辑，前序卡 id 保留在反查表 |
+| 新增 | 面板行展示限长 | 长说明/长思考行撑爆面板 | `_PANEL_LINE_DISPLAY_MAX = 300`：超出截断加「…」（截断点在围栏内补闭栏；耗时键随视图对齐），仅影响卡片视图，状态缓冲保留全文 |
+| 新增 | 面板独立体积预算 | 一轮一卡后面板随整轮增长 | `_PANEL_BYTE_BUDGET = 8_000`（面板元素序列化口径）：超出从最旧行裁剪 +「⚡ 前 N 项已省略」提示（与既有元素/字节裁剪同一机制）；流式更新、建卡、定稿面板重建三处同口径。27KB 整卡守卫（`_enforce_card_byte_budget`）与 200 组件守卫保留，续卡切分目标 27,000 与之同线 |
+| 调整 | 回合存活期的静默封口阈值 | 一张卡要撑过整轮所有工具；上下文压缩/长工具 300s+ 静默有生产实证（11-08 16:05），按孤儿卡 300s 封口会让后续段重新开卡 | 卡所属宿主回合仍在进行（起点钩子已到、终点未到）时，看门狗与 GC 的静默阈值放宽到 `_TURN_OPEN_IDLE_CAP_SEC = 1800`；终点钩子丢失时仍以此上限最终收口。非回合卡阈值不变 |
+| 修复 | 长任务心跳覆盖正文 | 宿主心跳（`run_turn._run_agent_notify_long_running`，默认 180s）首条 send 并入面板时拿到卡片消息 id，之后按该 id `edit_message` 原地更新——旧实现把它当正文快照，正文被替换成「⏳ Working — N min」 | `handle_edit` 识别通知文本（`classify._is_notice_text`）→ 原地更新面板心跳行，正文不动（新旧语义均生效） |
+| 保留 | 兜底与既有语义 | — | 看门狗/GC/孤卡/停机封口不变；`_renew_stream_if_due` 540s 主动续期在 >20 分钟长回合内持续生效（假时钟测试覆盖）；clarify 暂停/续流（v2.0.26）同卡成立（edit 通道：新段到达即解除暂停、移除暂停行）；native `handle_stream_frame` 路径未改；cron / 通知 / 回合外 oneshot（`_send_oneshot_card`）不变 |
+| 发现 | `md._fence_balanced` 不识别正文中段的围栏 | `_RE_FENCE_LINE` 未开 `re.MULTILINE`，只匹配串首围栏，`_split_long_text` 的围栏切点校验实际不生效 | 本版未改既有函数（避免改变 cron/oneshot 分块）；续卡切分使用第 2 轮新增的独立围栏/表格识别（`_md_line_flags` / `_md_safe_cuts`） |
+| 版本 | — | — | `plugin.yaml` / `pyproject.toml`：2.2.0 |
+| 验证（第 1 轮） | — | — | 新增 `tests/test_v220_single_card_turn.py`（25 例：多段一卡/运行中正文/CH_FINAL 与仅流式两条终点路径/短段 notify 首发/旧语义保持/取消与失败兜底正文/插话与新回合（含适配器层分流判据与钩子调用顺序）/行限长/面板预算/续卡体积与拼接完整/代码块不切/溢出切分拼接/溢出切分+续卡/假时钟续期/clarify 同卡/cron oneshot/回合存活静默不误封/心跳 edit 不覆盖正文/看门狗收口）；全量 1079 passed，失败仅为任务书列明的 4 个既有用例 |
+
+### v2.2.0 第 2 轮（Codex 第 1 轮审计意见修复）
+
+| # | 审计意见 | 修复 |
+|---|---|---|
+| 1 | 排队 follow-up 的最终回复被已封卡短路吞掉 | 真实顺序：`run_turn:1724/1750` 先包夹 follow-up B 的起点/终点钩子，外层 `base.py:4394` 才 `_send_final_text(event=A)`（reply_to = A 锚点）。`_on_final_send` 对已封卡改走 `_late_final`：与本卡/本回合链近期封卡正文同文 → 幂等成功；回合链仍在进行（A 未到终点）且内容不同 → `_rewrite_sealed_body` 重开流式把正文写进 B 卡再关流式（页脚不动，原作正文的说明行放回面板）；B 未产卡 → 另起卡并引用 B；更新失败/放不下/回合已全部结束 → 返回 None 交原生发送，**绝不在未展示时返回成功** |
+| 2 | 同群并发会话串卡、串话题 | 会话分道：绑定键 = 宿主 `_event_session_key(event)`（含 `group_sessions_per_user` / `thread_sessions_per_user` 配置，与宿主会话划分同一事实源）。composer 以「槽位」承载每个会话：唯一/首个会话槽位 = chat_id（私聊/单会话群与第 1 轮逐字一致），并发会话槽位 = chat_id + `\x1f` + session key；飞书 API 经 `_real_chat` 还原。出站帧定位：edit 按卡片消息 id；send 按显式锚点（卡片消息 id / 入站消息 id → 会话，adapter 入站时 `note_inbound` 登记；adapter 的「最近入站锚」回退不作归属证据）→ 唯一进行中会话 → 话题唯一匹配；仍无法确定 → 回落原生，绝不写进另一会话的卡。回合起点只封本会话槽位的旧卡 |
+| 3 | 续卡前序卡写入失败仍推进偏移 | `_roll_continuation` 提交顺序改为：① 前序卡正文写到切点并确认成功 → ② 建并投递续卡 → ③ 才提交偏移/切状态 → ④ 前序卡收口（装饰）。①② 失败即上抛、偏移不动、全文保留，帧路径回落原生（降级收口后仅当本帧内容确已落卡才报成功），回合终点路径经原生通道补发全文 |
+| 4 | 29,000 字节硬阈值可被绕过 | 删除固定 `_CONT_FOOTER_RESERVE_BYTES`；`_card_bytes` 按实际页脚（`finalize.footer_bytes`，当前配置与模型名实测）与定稿面板（`finalize.build_final_panel`，与 `_reseal_panel` 同一构造）测量：流式期上传 ≤ 27,000、定稿后整卡 ≤ 29,000（余量 `_CARD_FIT_MARGIN_BYTES = 256`）。全量/增量上传前都经 `_ensure_body_fits`；无安全切点或达 `_MAX_CONT_ROLLS` → `_CardOverflow`：卡上只落限长预览（`body_overflow` 说明行），全文保留并原生投递（composer 新增 `native_sender`，adapter 注入内置飞书 `send`） |
+| 5 | 中间说明永久留在续卡链 | 宿主回合进行中正文用途未定：超限只上传限长预览（`body_preview` 说明行，状态保留全文），不切续卡；回合终点确认是结论（`_finalize` → `commit=True`）才提交续卡链。未接钩子的旧语义仍即时切续卡 |
+| 6 | 续卡切分破坏 Markdown 与原始换行 | `split_markdown_for_budget` 重写：逐行状态机识别 ``` / `~~~` 围栏（闭栏同字符且长度 ≥ 开栏、无 info）与表格行（含分隔行与无前导竖线的表头/数据行）；切点只在行首、`head + rest == 原文`；找不到安全切点返回 `("", text)` 交降级路径，不再退回围栏/表格内硬切。续卡正文不再剥前导换行（前序各卡原文 `cont_parts` + 本卡原文 == 逻辑全文） |
+| 7 | 插话误记排队/被丢弃的消息 | 废弃「未进待处理槽即插话」。只认宿主明确接纳证据：redirect = 运行中回合开场事件 `reply_anchor_override` 由非本锚变为本消息锚；steer = agent 的 steer 注入缓冲（`_pending_steer`）在本次分流前后以前缀方式增长、且新增部分的宿主 origin JSON 精确含 `"message_id": "<本消息 id>"`（新增部分有 origin 时不看正文，防并发 steer 的另一条消息正文包含本条短文本；仅无 origin 的旧宿主才认正文全等）（不用 `_turn_user_intervened`：`interrupt()` 也会置该旗标，而 interrupt 模式的消息去下一回合）。同时复核同一宿主会话、同一运行中回合（turn/agent/开场事件同对象、运行事件 id 未变、composer 活跃卡回合锚一致），且待处理槽为空、本消息不在持久 FIFO。宿主表面缺失/防抖延后分流/授权拒绝/控制回复 → 不记（宁可漏记） |
+| 8 | 独立段落被误判为续段 | 流式预览新消息（非终值帧）即使以前段原文开头也按新段处理（前段入面板）；仅同文重投或终值帧（notify）全量延续才整体替换。溢出续段判据：显式（新消息以本卡消息 id 为锚，宿主 `_split_first_send`）或「前段后无任何面板活动 + 前段 ≥ 3,000 字 + `_OVERFLOW_TAIL_WINDOW_SEC`（2.0s）内到达」——关闭进度输出时工具前长说明不再拼进结论 |
+| 9 | 新回合未引用新消息；兜底封卡留空正文 | 钩子模式下新回合首帧经 CH_FINAL 建卡时引用回合起点锚点；看门狗、GC 孤卡、停机收口与回合终点复用同一非空正文规则（`_fallback_body`） |
+
+新常量：`_LANE_SEP`、`_ANCHOR_SESSIONS_MAX = 512`、`_OVERFLOW_TAIL_WINDOW_SEC = 2.0`、`_RECENT_BODIES_MAX = 8`、`_CARD_FIT_MARGIN_BYTES = 256`；删除 `_CONT_FOOTER_RESERVE_BYTES`。新 i18n：`body_preview`、`body_overflow`。
+
+验证（第 2 轮）：`tests/test_v220_single_card_turn.py` 共 49 例（新增 24 例覆盖 #1–#9，录制客户端改为每次变更后实测 29,000 字节并支持故障注入）；全量测试失败仅为任务书列明的 4 个既有用例。
+
+**已知局限**
+
+1. 插话识别依赖宿主私有表面（`gateway_runner._peek_session_state`、`agent._pending_steer`、`reply_anchor_override`）；文本防抖（busy text queue 模式）延后分流、agent 在分流返回前已取走 steer 缓冲（竞态）、宿主开启 `privacy.redact_pii`（origin 里的 id 被散列）都不记行（宁可漏记）。
+2. 同群并发会话中既无锚点也无话题的出站帧（如按用户分会话、非话题群里的工具进度气泡）回落原生文本气泡，不进任何卡片面板。
+3. 迟到终值改写原卡依赖「关流式后再重开流式」的 CardKit 能力（本地无法真机验证）；重开或写入失败即交原生发送（不丢内容，但会多出一条消息）。整轮全部结束后才到达的不同终值同样交原生发送。
+4. 溢出续段的时序判据（2.0s 窗口）是启发式：工具执行 + 模型首 token 若极快（<2s）且前段 ≥3,000 字、期间无任何面板活动，仍可能把工具前长说明拼进结论。
+5. 宿主回合进行中超过单卡上限的正文先只显示预览，回合结束后才展开为续卡链（避免把中间说明封进续卡）。
+6. 段尾 finalize 后、终点钩子前的短窗口内，卡仍显示流式态（spinner）；终点钩子丢失时由看门狗在 `_TURN_OPEN_IDLE_CAP_SEC`（1800s）静默后收口。
+7. 宿主 `display.cleanup_progress: true`（默认 false）时，心跳消息 id 即卡片消息 id，回合后清理会删除卡片（既有行为，本版未改）。
+8. 会话分道表 / 话题表 / 迟到终值去重表按「群 × 会话」增长（与既有 `_states` 同量级，`clear()` 清空，未单独设上限）；降级收口的「本帧是否已落卡」判定只剥宿主默认光标 ` ▉`，自定义光标时会判为未落而补发原生消息（可能重复，不会丢）。
+
+### v2.2.0 第 3 轮（Codex 第 2 轮审计意见 A / B）
+
+| # | 审计意见 | 修复 |
+|---|---|---|
+| A | 慢卡片写入可截掉长回复前半段；关闭进度时快速工具后的独立段可能被拼接 | **删除时间窗启发式**（`_OVERFLOW_TAIL_WINDOW_SEC` 与 `last_body_at` 移除）。宿主 `_seal_overflow_heads` 的封前段 edit（`finalize=True, is_turn_final=False`，`is_turn_final` 不下发适配器）与余下正文 `_first_send`（`reply_to` = 回合锚）在适配器层与「工具边界段尾 + 新段」同形，无可观察标记；唯一显式信号是 `_split_first_send` 的链式前段以上一段消息 id 为 `reply_to`（stream_consumer.py:869-884）——只有它在运行中拼接。归属不明一律按新段（前段入面板），并记入归属不明链（前段后无明确段边界——只有工具行与 clarify 算边界，💬 中继/心跳/插话不算，慢写入期间排队落卡的这些帧不再断链——且前段 ≥ `_OVERFLOW_HEAD_MIN_CHARS`：飞书 `message_len_fn = len`，宿主切点 ≥ `cp_budget//2` ≈ 3,950 码点，stream_consumer.py:952-956）。回合终点（`_seal_turn`；看门狗/GC 孤卡/停机/收口降级经 `_seal_live_card(fill_empty=True)`）先 `_rejoin_overflow_heads`：链上前段 + 正文合计 ≥ `_OVERFLOW_MIN_TOTAL_CHARS`（6,000；宿主仅在前段 + 余下 > safe_limit ≈ 7,898 时切分，stream_consumer.py:686/948）才回拼——正文 = 链上前段 + 当前正文（与显式续段同一 `\n` 拼接），相应说明行移出面板；正文已以链首前段开头（宿主权威全文整体替换）则不重复。两条长度下限都是宿主不变量：不满足即确定是独立段（关闭进度时的工具前说明不拼进结论）。宿主对拆分投递按 `_stream_ledger` 全文记账并跳过终值重投（stream_consumer.py:342-348），回拼保证卡上最终正文为全文；超单卡上限照常提交续卡链或原生补发全文 |
+| B | 排队 follow-up 的终值被跨回合去重吞掉 | 适配器覆写 `send_final_ledgered`：投递期间以 contextvar `HOST_FINAL_TURN_ID` 携带宿主回合身份（`event.ledger_message_id`——排队链终端入站消息 id，run_turn.py:222——否则 `event.message_id`）。`_recent_bodies` 改记 `(回合锚, 正文)`；`_late_final` 只对**同一回合**（身份 == 卡的回合锚）已确认展示的正文去重，跨回合同文一律不去重：A 已展示「收到」、B 卡封着说明时，B 的「收到」重开 B 卡写入。身份明确属于另一回合 → 原生投递；身份未知（非 ledger 投递）时仅当卡回合锚 == 终值引用锚才视为同回合；未接回合钩子的旧语义不变 |
+
+新常量：`_OVERFLOW_MIN_TOTAL_CHARS = 6000`、`HOST_FINAL_TURN_ID`（contextvar）；删除 `_OVERFLOW_TAIL_WINDOW_SEC`、`CardTurnState.last_body_at`，新增 `CardTurnState.amb_heads`。
+
+调整的第 2 轮用例：`test_long_commentary_then_gap_not_concatenated` 删去 `last_body_at` 时间注入（断言不变，现由合计长度下限保证）；`test_chained_overflow_head_concatenates` 删去 `last_body_at` 调整；`test_late_final_updates_followup_card` 末尾重投改为携带 B 的回合身份（真实宿主经 `send_final_ledgered`）。
+
+验证（第 3 轮）：`tests/test_v220_single_card_turn.py` 共 55 例（新增 6 例：慢写入后尾段 → 全文、慢写入期间心跳/💬 中继插入仍全文、关闭进度快速工具独立段不拼接、看门狗收口回拼、经适配器覆写的跨回合同文写入 B 卡 + 同回合重投去重、同文仅同回合去重）；全量失败仅为既有 4 项。
+
+**已知局限（第 3 轮）**：取代第 2 轮局限 4——关闭进度输出时，≥3,000 字的工具前说明与随后结论合计 ≥6,000 字（且其间无工具行）会在回合终点拼接（全文完整、不丢，但说明进入正文）；宿主在同一 tick 内封前段并发尾段（stream_consumer.py:592-661），其间落卡的当前工具行意味着被切分的是工具前说明（结论是之后完整到达的新段，不受影响）；唯一残余是更早工具的进度行迟到、恰好落在**最终回答**的封前段与尾段之间——此时链断开，正文仅余后段（前段在面板）；宿主切点受未定型（脱敏保留）文本钳制 `min(split_at, settled)` 时前段可能短于下限而不回拼；忙时改道（`reply_anchor_override`）回合的 ledger 身份与卡回合锚不同，迟到终值走原生投递（可能多一条消息，不丢）。
+
 ## v2.1.0（2026-12-09；Hermes Agent 1.0.0 适配）
 
 > 背景：Hermes 自 v0.23.6 起把飞书移出核心，改为官方 `feishu` 插件（1.0.0 catalog 固定 sha `e4bebe24`）；1.0.0 中 `plugins.platforms.feishu.adapter` 等旧内置路径已不存在，v2.0.36 的 `register()` 会因找不到基类抛 RuntimeError，`feishu-streaming` 整体失效。本版对照 Hermes 1.0.0 源码、官方飞书插件源码与 v0.23.5 旧内置适配器逐项核对后做最小适配。

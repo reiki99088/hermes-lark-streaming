@@ -33,6 +33,9 @@ from .tool_icons import resolve_tool_icon, split_notice_lead, tool_display_title
 __all__ = [
     '_enforce_card_byte_budget',
     '_enforce_card_element_limit',
+    '_enforce_panel_byte_budget',
+    'clip_panel_line',
+    'panel_lines_view',
     '_parse_line_cached',
     'build_streaming_card_v2',
     'md_hygiene_cached',
@@ -49,6 +52,20 @@ _ELEMENT_LIMIT_MARGIN = 5
 # 19.3KB/update、~12KB 答案即撞 200860 → 全通道中途降级；27KB = 90% 安全线，
 # 余量吸收 hint 注入与序列化口径差（client 侧 200860 不可重试分类为第二层）。
 _CARD_BYTE_BUDGET = 27_000
+
+# v2.2.0（一轮一卡）：长回合卡长期打开，面板持续增长——三道独立预算协调：
+# ① 面板行展示限长：单行超 300 字截断加省略号（仅卡片视图；状态缓冲恒存全文）；
+# ② 面板体积预算：面板元素序列化 >8,000 字节从最旧行裁起（沿用「前 N 项已省略」
+#    提示机制），给正文留出空间；
+# ③ 整卡硬阈值 29,000 字节（管理员指定）：composer 按「实际页脚 + 定稿面板」实测
+#    整卡（engine._card_bytes，第 2 轮审计 #4 取代固定 2,000 页脚预留）：流式期
+#    上传 ≤27,000（与 27KB 面板裁剪守卫 _CARD_BYTE_BUDGET 同线，守卫不二次裁剪）、
+#    定稿后整卡 ≤29,000；超限按段落边界切出「续卡」（engine._ensure_body_fits），
+#    无安全切点则保留全文走降级路径。
+_PANEL_LINE_DISPLAY_MAX = 300
+_PANEL_BYTE_BUDGET = 8_000
+_CARD_HARD_BYTE_LIMIT = 29_000
+_RE_PANEL_FENCE_LINE = re.compile(r"^\s*```", re.MULTILINE)
 
 # ── UX-1a（审计，2026-11-09）：裁剪提示诚实化 + 双语 ─────────────────────────
 # 旧措辞「⚡ 还有 N 项已折叠」有两处不实：①「已折叠」暗示项被收起可展开看，
@@ -174,6 +191,47 @@ def md_hygiene_line_cached(text: str, cache: dict[str, str] | None = None) -> st
         out = cache[text] = _downgrade_tables(
             optimize_markdown_style(text), limit=_MAX_CARD_TABLES)
     return out
+
+
+def clip_panel_line(text: str, limit: int = _PANEL_LINE_DISPLAY_MAX) -> str:
+    """v2.2.0：面板行展示限长（超出截断加省略号；只作用于卡片视图）.
+
+    截断点落在未闭合围栏内时补闭栏（省略号在栏内末行），防止半截代码块
+    把后续面板行吞进代码样式。永不抛异常；未超限原样返回（同一对象）。
+    """
+    try:
+        if not text or len(text) <= limit:
+            return text
+        cut = text[:limit].rstrip()
+        if len(_RE_PANEL_FENCE_LINE.findall(cut)) % 2 == 1:
+            return f"{cut}…\n```"
+        return f"{cut}…"
+    except Exception:  # noqa: BLE001 — 视图装饰，失败按原文
+        return text
+
+
+def panel_lines_view(
+    lines: list[str],
+    durations: dict[str, str] | None = None,
+    cache: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """v2.2.0：状态行 → 卡片视图（限长截断 + 流式 markdown 卫生化）+ 对齐的耗时表.
+
+    耗时表以「行文本」为键（渲染层按 strip_dedup_suffix(视图行) 查找）：被截断的
+    行键随视图变化，这里把原键的耗时标签同步挂到视图键上，截断不丢耗时。
+    状态缓冲（入参 lines）不被修改。
+    """
+    out_durations = dict(durations or {})
+    view: list[str] = []
+    for ln in lines or []:
+        clipped = clip_panel_line(ln)
+        shown = md_hygiene_line_cached(clipped, cache)
+        if clipped is not ln:
+            label = out_durations.get(strip_dedup_suffix(ln))
+            if label:
+                out_durations.setdefault(strip_dedup_suffix(shown), label)
+        view.append(shown)
+    return view, out_durations
 
 
 def _round_elapsed_ms(lines: list[str], line_times: list[float]) -> dict[int, float]:
@@ -524,6 +582,68 @@ def _enforce_card_byte_budget(
         else:
             children.insert(0, _hint_element(trimmed))
         panel["elements"] = children
+    return card
+
+
+def _enforce_panel_byte_budget(
+    card: dict[str, Any],
+    *,
+    max_bytes: int = _PANEL_BYTE_BUDGET,
+    panel_element_id: str = UNIFIED_PANEL_ELEMENT_ID,
+) -> dict[str, Any]:
+    """v2.2.0：面板独立体积预算（默认 8,000 字节，面板元素序列化口径）.
+
+    一轮一卡后面板随整轮工具/说明持续增长；独立预算保证正文始终有空间。
+    超预算从最旧面板子项裁起（与 _enforce_card_byte_budget 同款走查：hint 行
+    钉在最前不被裁、计数跨调用累加、裁到仅剩 1 项为止），只作用于本次上传
+    视图；无面板/结构异常原样返回。永不抛异常。
+    """
+    try:
+        body = card.get("body", {})
+        elements = body.get("elements", []) if isinstance(body, dict) else []
+        panel = None
+        for elem in elements:
+            if (isinstance(elem, dict) and elem.get("element_id") == panel_element_id
+                    and elem.get("tag") == "collapsible_panel"):
+                panel = elem
+                break
+        if panel is None:
+            return card
+        size = _card_serialized_size(panel)
+        if size <= max_bytes:
+            return card
+        children: list[dict] = panel.get("elements", [])
+        if len(children) <= 1:
+            return card
+        hint_present = any(
+            _hint_count_of(ch.get("content") if isinstance(ch, dict) else None) is not None
+            for ch in children)
+        reserve = 0 if hint_present else _card_serialized_size(_hint_element(0))
+        trimmed = 0
+        while size + reserve > max_bytes and len(children) > 1:
+            first = children[0] if isinstance(children[0], dict) else {}
+            remove_idx = 1 if _hint_count_of(first.get("content")) is not None else 0
+            if remove_idx >= len(children):
+                break
+            children.pop(remove_idx)
+            trimmed += 1
+            size = _card_serialized_size(panel)
+        if trimmed > 0:
+            hint_idx = None
+            for i, child in enumerate(children):
+                if isinstance(child, dict) and _hint_count_of(child.get("content")) is not None:
+                    hint_idx = i
+                    break
+            if hint_idx is not None:
+                existing = _hint_count_of(children[hint_idx].get("content")) or 0
+                en_text, zh_text = _hint_texts(existing + trimmed)
+                children[hint_idx]["content"] = en_text
+                children[hint_idx]["i18n_content"] = {"zh_cn": zh_text, "en_us": en_text}
+            else:
+                children.insert(0, _hint_element(trimmed))
+            panel["elements"] = children
+    except Exception:  # noqa: BLE001 — 预算守卫纯防御，失败按原卡上传（旧行为）
+        return card
     return card
 
 
