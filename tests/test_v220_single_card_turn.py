@@ -986,6 +986,8 @@ class TestHardLimit:
 # ── #5：用途未定的长说明不提交续卡链 ─────────────────────────────────────
 class TestUndeterminedBody:
     async def test_long_commentary_before_tool_never_rolls(self):
+        """运行中用途未定的超长段只传限长预览、不提交续卡；第 4 轮：回合终点它（≥3,000 字、
+        无法排除是切分前段）全文回到正文，走续卡链，各卡拼接逐字等于全文."""
         comp, client = _make()
         long_c = _long_answer(30)
         await comp.begin_turn(CHAT, U1)
@@ -994,11 +996,12 @@ class TestUndeterminedBody:
         assert "回合结束后完整展示" in client.cards["card1"]["content"]
         await _progress(comp, TOOL1)  # 原来是工具前说明 → 入面板
         await _segment(comp, FINAL)
+        assert len(client.order) == 1  # 回合进行中没有被封口的「说明续卡」
         await comp.end_turn(CHAT, U1, SUCCESS)
-        st = comp._states[CHAT]
-        assert len(client.order) == 1  # 没有被封口的「说明续卡」
-        assert client.cards["card1"]["content"] == FINAL
-        assert f"💬 {long_c}" in st.status_lines  # 状态保留全文
+        assert len(client.order) >= 2
+        contents = [_strip_marker(client.cards[c]["content"]) for c in client.order]
+        assert "".join(contents) == f"{long_c}\n{FINAL}"
+        assert client.footer_cards() == [client.order[-1]]
         assert client.violations == []
 
 
@@ -1367,6 +1370,561 @@ class TestOverflowNoTimeWindow:
         assert client.cards["card1"]["content"] == f"{OV_HEAD}\n{OV_TAIL}"
         assert "第一部分" not in _panel_rows(client, "card1")
 
+    async def test_duplicate_progress_snapshot_between_overflow_parts_keeps_full_text(self):
+        """重复工具进度快照落在溢出切分两段之间 → 不切断归属不明链，终点保住前后全文."""
+        comp, client = _make()
+        await comp.begin_turn(CHAT, U1)
+        await _progress(comp, TOOL1)
+        await _segment(comp, OV_HEAD)
+        await _progress(comp, TOOL1)  # 同一条工具进度重送（accumulate 快照重复）
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        st = comp._states[CHAT]
+        assert st.logical_body == f"{OV_HEAD}\n{OV_TAIL}"
+        assert client.cards["card1"]["content"] == f"{OV_HEAD}\n{OV_TAIL}"
+        assert "第一部分" not in _panel_rows(client, "card1")
+        assert "北京天气" in _panel_rows(client, "card1")
+        assert len(client.order) == 1 and client.cards["card1"]["closed"] == 1
+        assert client.violations == []
+
+    async def test_same_tool_progress_update_does_not_cut_overflow(self):
+        """同一工具的 pending→preview 原地进度更新落在两段之间 → 不是新工具边界，终点保住全文."""
+        comp, client = _make()
+        await comp.begin_turn(CHAT, U1)
+        await _progress(comp, "🔍 web_search...")
+        await _segment(comp, OV_HEAD)
+        await _progress(comp, TOOL1)  # 同一工具 pending → preview 原地取代
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        st = comp._states[CHAT]
+        assert st.logical_body == f"{OV_HEAD}\n{OV_TAIL}"
+        assert client.cards["card1"]["content"] == f"{OV_HEAD}\n{OV_TAIL}"
+        assert "第一部分" not in _panel_rows(client, "card1")
+        assert "北京天气" in _panel_rows(client, "card1")
+        assert len(client.order) == 1 and client.cards["card1"]["closed"] == 1
+        assert client.violations == []
+
+    async def test_real_new_tool_boundary_long_segment_not_lost(self):
+        """两段之间出现真正的新工具（含累计快照）：第 4 轮起不再猜测 → 长前段全文进正文
+        （说明进正文可接受），不重复、工具行仍在面板."""
+        comp, client = _make()
+        await comp.begin_turn(CHAT, U1)
+        await _progress(comp, TOOL1)
+        await _segment(comp, OV_HEAD)
+        await _progress(comp, f"{TOOL1}\n{TOOL2}")  # 累计快照含旧 TOOL1 + 真正新增 TOOL2
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        assert content.count(OV_HEAD) == 1
+        panel = _panel_rows(client, "card1")
+        assert "第一部分" not in panel
+        assert "北京天气" in panel and "北京空气质量" in panel
+        assert len(client.order) == 1 and client.cards["card1"]["closed"] == 1
+        assert client.violations == []
+
+    async def test_clarify_boundary_long_segment_not_lost(self):
+        """两段之间出现 clarify 边界：第 4 轮起长前段全文同样回到正文、不重复."""
+        comp, client = _make()
+        await comp.begin_turn(CHAT, U1)
+        await _segment(comp, OV_HEAD)
+        assert await comp.suspend_for_clarify(CHAT, "确认继续吗？") is True
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        assert content.count(OV_HEAD) == 1
+        assert "第一部分" not in _panel_rows(client, "card1")
+        assert len(client.order) == 1 and client.cards["card1"]["closed"] == 1
+        assert client.violations == []
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# v2.2.0 第 4 轮：长段不只留在折叠面板（不再猜测前段之后是否有工具边界）
+# ═══════════════════════════════════════════════════════════════════════════
+PENDING_SEARCH = "🔍 web_search..."  # 同一工具的 pending 行（随后被 preview 原地取代）
+P_LINE = TOOL1
+A_LINE = TOOL2
+
+
+def _card_texts(client) -> list[str]:
+    return [_strip_marker(client.cards[c]["content"] or "") for c in client.order]
+
+
+async def _p_a_h(comp, p_line=P_LINE, head=OV_HEAD):
+    """P → A → H（H 段尾 finalize 封口，宿主 _seal_overflow_heads 同形）。"""
+    await comp.begin_turn(CHAT, U1)
+    await _progress(comp, p_line)
+    await _progress(comp, A_LINE)
+    await _segment(comp, head)
+
+
+class TestLongSegmentNeverPanelOnly:
+    @pytest.mark.parametrize("p_line", [P_LINE, PENDING_SEARCH])
+    async def test_resent_old_progress_between_head_and_tail(self, p_line):
+        """1. P → A → H → 重送旧 P → T → 收口：正文含 H 全文且在 T 之前."""
+        comp, client = _make()
+        await _p_a_h(comp, p_line)
+        await _progress(comp, p_line)  # 旧进度重送
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        assert content.count(OV_HEAD) == 1
+        assert "第一部分" not in _panel_rows(client, "card1")
+        assert len(client.order) == 1 and client.cards["card1"]["closed"] == 1
+        assert client.violations == []
+
+    async def test_cumulative_progress_snapshot_between_head_and_tail(self):
+        """2. P → A → H → [P, A] 累计快照 → T：同上."""
+        comp, client = _make()
+        await _p_a_h(comp)
+        await _progress(comp, f"{P_LINE}\n{A_LINE}")
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        assert content.index(OV_HEAD) < content.index(OV_TAIL)
+        assert "第一部分" not in _panel_rows(client, "card1")
+        assert client.violations == []
+
+    async def test_late_repeat_count_between_head_and_tail(self):
+        """3. P → A → H → 迟到「A (×2)」→ T：同上."""
+        comp, client = _make()
+        await _p_a_h(comp)
+        await _progress(comp, f"{A_LINE} (×2)")
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        assert "第一部分" not in _panel_rows(client, "card1")
+        assert client.violations == []
+
+    async def test_later_segment_boundary_does_not_clear_record(self):
+        """4. P → A → H → 重送旧 P → T → 新工具 X → C → 收口：H（及其后继 T）全文仍可见（I2）."""
+        comp, client = _make()
+        await _p_a_h(comp)
+        await _progress(comp, P_LINE)
+        await _segment(comp, OV_TAIL)
+        await _progress(comp, TOOL3)  # 真正的新工具
+        await _segment(comp, FINAL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}\n{FINAL}"
+        assert content.count(OV_HEAD) == 1 and content.count(OV_TAIL) == 1
+        panel = _panel_rows(client, "card1")
+        assert "第一部分" not in panel and "第二部分" not in panel
+        assert "北京明天预报" in panel
+        assert client.violations == []
+
+    async def test_tail_write_failure_degraded_seal_keeps_head(self):
+        """5. P → A → H → 重送旧 P → T 首次写卡失败 → 降级收口：可见内容含 H 全文与 T（I3）."""
+        native = _NativeRec()
+        comp, client = _make(native=native)
+        orig = client.cardkit_stream_element
+        failed: list[str] = []
+
+        async def _flaky(card_id, element_id, content, sequence=0):
+            if OV_TAIL in content and not failed:
+                failed.append(card_id)
+                raise RuntimeError("injected tail write failure")
+            return await orig(card_id, element_id, content, sequence)
+
+        client.cardkit_stream_element = _flaky
+        await _p_a_h(comp)
+        await _progress(comp, P_LINE)
+        r = await _send_stream(comp, OV_TAIL)
+        assert failed == ["card1"]
+        st = comp._states[CHAT]
+        assert st.degraded and st.finalized
+        visible = client.cards["card1"]["content"] + "".join(c[1] for c in native.calls)
+        assert OV_HEAD in visible and OV_TAIL in visible
+        assert visible.index(OV_HEAD) < visible.index(OV_TAIL)
+        # 卡上已落全文 → 本帧确已展示，报成功；终点钩子不再重复收口
+        assert client.cards["card1"]["content"] == f"{OV_HEAD}\n{OV_TAIL}"
+        assert r is not None and r.success
+        assert client.cards["card1"]["closed"] == 1
+        assert await comp.end_turn(CHAT, U1, SUCCESS) is False
+        assert client.cards["card1"]["content"] == f"{OV_HEAD}\n{OV_TAIL}"
+
+    async def test_tail_write_and_seal_failure_delivers_head_natively(self):
+        """5b. 降级收口也写不上卡：本帧不谎报成功（宿主原生补发本帧）；第 5 轮起插件不再
+        原生补发全文——H 已在卡上（H 段流式时落卡）则不补发，T 只交宿主补发一次."""
+        native = _NativeRec()
+        comp, client = _make(native=native)
+        await _p_a_h(comp)
+        await _progress(comp, P_LINE)
+        client.fail_stream.add("card1")
+        r = await _send_stream(comp, OV_TAIL)
+        assert r is None  # 未落卡：回落宿主原生发送本帧
+        assert comp._states[CHAT].degraded
+        sent = [c[1] for c in native.calls]
+        assert not any(OV_TAIL in t for t in sent)  # 当前帧不由插件补发（避免 T 重复）
+        assert _full_count(sent + [client.cards["card1"]["content"] or ""], OV_HEAD) == 1
+
+    async def test_real_new_tools_head_not_lost_or_duplicated(self):
+        """6a. P → A → B → H → T：H 进入正文可接受；不丢 H、不重复 H、工具行仍在面板."""
+        comp, client = _make()
+        await comp.begin_turn(CHAT, U1)
+        for line in (TOOL1, TOOL2, TOOL3):
+            await _progress(comp, line)
+        await _segment(comp, OV_HEAD)
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content.count(OV_HEAD) == 1 and OV_TAIL in content
+        assert content.index(OV_HEAD) < content.index(OV_TAIL)
+        panel = _panel_rows(client, "card1")
+        assert "第一部分" not in panel
+        for name in ("北京天气", "北京空气质量", "北京明天预报"):
+            assert name in panel
+        assert client.violations == []
+
+    async def test_new_tool_after_head_not_lost_or_duplicated(self):
+        """6b. H → 新工具 TOOL2 → T：H 进入正文可接受；不丢、不重复、工具行仍在面板."""
+        comp, client = _make()
+        await comp.begin_turn(CHAT, U1)
+        await _progress(comp, TOOL1)
+        await _segment(comp, OV_HEAD)
+        await _progress(comp, TOOL2)
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        panel = _panel_rows(client, "card1")
+        assert "第一部分" not in panel
+        assert "北京天气" in panel and "北京空气质量" in panel
+        assert client.violations == []
+
+    async def test_short_commentary_stays_in_panel(self):
+        """7. 短说明（<3,000 字）+ 工具 + 结论：说明仍入面板、正文只有结论（v2.2.0 设计）."""
+        comp, client = _make()
+        await comp.begin_turn(CHAT, U1)
+        await _segment(comp, SEG1)
+        await _progress(comp, TOOL1)
+        await _segment(comp, FINAL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        assert client.cards["card1"]["content"] == FINAL
+        assert f"💬 {SEG1}" in comp._states[CHAT].status_lines
+        assert SEG1 in _panel_rows(client, "card1")
+
+    async def test_long_commentary_provably_not_split_stays_in_panel(self):
+        """I4：长说明 + 其后继段合计不足宿主切分阈值 → 确定不是切分，不拼."""
+        comp, client = _make()
+        long_c = "我先梳理一下背景。" + "背景说明。" * 700
+        await comp.begin_turn(CHAT, U1)
+        await _segment(comp, long_c)
+        await _progress(comp, TOOL1)
+        await _segment(comp, FINAL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        assert client.cards["card1"]["content"] == FINAL
+        assert f"💬 {long_c}" in comp._states[CHAT].status_lines
+
+    async def test_host_full_text_already_in_body_not_duplicated(self):
+        """8. 宿主已发完整全文（正文已以 H 开头）：不重复拼接."""
+        comp, client = _make()
+        await _p_a_h(comp)
+        await _segment(comp, OV_TAIL)
+        await _final_send(comp, f"{OV_HEAD}\n{OV_TAIL}")  # 宿主权威全文整体替换
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        assert content.count(OV_HEAD) == 1 and content.count(OV_TAIL) == 1
+        panel = _panel_rows(client, "card1")
+        assert "第一部分" not in panel and "第二部分" not in panel
+
+    async def test_host_full_text_edit_not_duplicated(self):
+        """8b. 尾段消息被宿主编辑成完整全文（正文以 H 开头）：不重复拼接."""
+        comp, client = _make()
+        await _p_a_h(comp)
+        r = await _send_stream(comp, OV_TAIL[:100])
+        await _edit(comp, r.message_id, f"{OV_HEAD}\n{OV_TAIL}", final=True)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        assert "第一部分" not in _panel_rows(client, "card1")
+
+    async def test_turn_isolation(self):
+        """9. 回合隔离：上一回合冲出正文的长段不得进入下一回合."""
+        comp, client = _make()
+        await comp.begin_turn(CHAT, U1)
+        await _segment(comp, OV_HEAD)
+        await _segment(comp, SEG1)  # 终点钩子丢失：下一回合起点做回合边界封口
+        await comp.begin_turn(CHAT, U2)
+        await _segment(comp, OV_TAIL, reply=U2)
+        await comp.end_turn(CHAT, U2, SUCCESS)
+        assert len(client.order) == 2
+        assert client.cards["card2"]["content"] == OV_TAIL
+        assert "第一部分" not in client.cards["card2"]["content"]
+        assert "第一部分" not in _panel_rows(client, "card2")
+        assert comp._states[CHAT].pushed_segments == []
+
+    async def test_rejoined_body_over_limit_rolls_continuation(self):
+        """10. 回拼后超过 29K：走续卡，各卡正文拼起来逐字等于全文（I5）."""
+        comp, client = _make()
+        head = "\n\n".join(f"第一部分第{i}段：" + "数据分析结论与说明。" * 40 for i in range(17))
+        tail = "\n\n".join(f"第二部分第{i}段：" + "数据分析结论与说明。" * 40 for i in range(17))
+        assert len(head) >= 3000 and len(head) + len(tail) > 7_898
+        full = f"{head}\n{tail}"
+        assert len(full.encode("utf-8")) > _CARD_HARD_BYTE_LIMIT
+        await _p_a_h(comp, head=head)
+        await _progress(comp, P_LINE)
+        await _segment(comp, tail)
+        assert len(client.order) == 1  # 回合进行中不提交续卡
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        assert len(client.order) >= 2
+        assert "".join(_card_texts(client)) == full
+        assert client.footer_cards() == [client.order[-1]]
+        # 第 5 轮（问题 2）：首卡最终面板不得残留已回拼长段的摘要行
+        assert "第一部分" not in _panel_rows(client, client.order[0])
+        for cid in client.order:
+            assert _card_serialized_size(client.final_card_json(cid)) <= _CARD_HARD_BYTE_LIMIT
+            assert client.cards[cid]["closed"] == 1
+        assert client.violations == []
+
+    async def test_watchdog_seal_mid_tail_keeps_head(self):
+        """I3：终点钩子丢失、看门狗收口（尾段可能仍在增长）同样回拼长段全文."""
+        comp, client = _make()
+        await _p_a_h(comp)
+        await _progress(comp, TOOL3)
+        await _segment(comp, SEG2, final=False)
+        st = comp._states[CHAT]
+        st.last_activity = time.monotonic() - (engine_mod._TURN_OPEN_IDLE_CAP_SEC + 60.0)
+        comp._watchdog_due(CHAT, st.card_id, st.turn_id)
+        await _settle()
+        assert st.finalized and client.cards["card1"]["closed"] == 1
+        assert client.cards["card1"]["content"] == f"{OV_HEAD}\n{SEG2}"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# v2.2.0 第 5 轮：长段回拼收尾（帧路径不重复补发、续卡面板、原地覆盖、💬 T 残留）
+# ═══════════════════════════════════════════════════════════════════════════
+BIG_HEAD = "\n\n".join(f"第一部分第{i}段：" + "数据分析结论与说明。" * 40 for i in range(17))
+BIG_TAIL = "\n\n".join(f"第二部分第{i}段：" + "数据分析结论与说明。" * 40 for i in range(17))
+assert len(f"{BIG_HEAD}\n{BIG_TAIL}".encode("utf-8")) > _CARD_HARD_BYTE_LIMIT
+
+
+def _frame_adapter(monkeypatch, comp, client):
+    """真实 adapter.send / edit_message：handle_* 返回 None 时落到宿主原生 send / edit；
+    插件收口路径的原生补发（_native_text_send）同样经宿主原生 send（同一份记录，保序）."""
+    from hermes_lark_streaming.plugin.adapter import FeishuStreamingAdapter
+
+    adapter, _seen, native_sent = _ledger_adapter_with_native(monkeypatch, comp, client)
+    base = FeishuStreamingAdapter.__mro__[1]
+    native_edits: list[tuple[str, str, bool]] = []
+
+    async def _fake_native_edit(self, chat_id, message_id, content, *, finalize=False):
+        native_edits.append((message_id, content, finalize))
+        return SimpleNamespace(success=True, message_id=message_id)
+
+    monkeypatch.setattr(base, "edit_message", _fake_native_edit, raising=False)
+    comp._native_sender = adapter._native_text_send
+    return adapter, native_sent, native_edits
+
+
+def _fail_once_on(client, needle: str) -> list[str]:
+    """含 needle 的第一次正文写卡瞬时失败（此后恢复）."""
+    orig = client.cardkit_stream_element
+    failed: list[str] = []
+
+    async def _flaky(card_id, element_id, content, sequence=0):
+        if needle in content and not failed:
+            failed.append(card_id)
+            raise RuntimeError("injected transient write failure")
+        return await orig(card_id, element_id, content, sequence)
+
+    client.cardkit_stream_element = _flaky
+    return failed
+
+
+def _full_count(texts: list[str], piece: str) -> int:
+    return sum(t.count(piece) for t in texts)
+
+
+class TestRejoinFinishing:
+    async def test_frame_send_transient_failure_does_not_resend_tail(self, monkeypatch):
+        """问题 1：H、T 各约 7K 中文（合计超 29K），T 首次写卡瞬时失败（经 adapter.send）：
+        H 全文可见恰好一次（此尺寸下卡上限长预览已含 H 全文 → 不再原生补发 H）；
+        T 在原生发送中只完整出现一次（宿主补发本帧，插件不补发）."""
+        comp, client = _make()
+        adapter, native_sent, _edits = _frame_adapter(monkeypatch, comp, client)
+        await _p_a_h(comp, head=BIG_HEAD)
+        await _progress(comp, P_LINE)
+        failed = _fail_once_on(client, BIG_TAIL[:40])
+        r = await adapter.send(
+            CHAT, BIG_TAIL, metadata={"expect_edits": True, "reply_to_message_id": U1})
+        assert failed == ["card1"]
+        assert r is not None and r.success
+        st = comp._states[CHAT]
+        assert st.degraded and st.finalized
+        natives = [n[1] for n in native_sent]
+        card = client.cards["card1"]["content"] or ""
+        assert BIG_HEAD in card and BIG_TAIL not in card  # 限长预览（含 H 全文 + T 开头）
+        assert _full_count(natives + [card], BIG_HEAD) == 1
+        assert not any(BIG_HEAD in t for t in natives)
+        assert _full_count(natives, BIG_TAIL) == 1
+        assert natives == [BIG_TAIL]  # 只有宿主补发的本帧
+        assert "第一部分" not in _panel_rows(client, "card1")
+        assert client.violations == []
+        assert await comp.end_turn(CHAT, U1, SUCCESS) is False
+        assert len(native_sent) == len(natives)  # 终点钩子不再补发
+
+    async def test_frame_send_transient_failure_head_not_on_card_sent_before_tail(self, monkeypatch):
+        """问题 1：H 大到卡上预览放不下全文、T 首次写卡瞬时失败（经 adapter.send）：
+        插件只原生补发 H，宿主补发 T；原生中 H 早于 T，H 全文可见恰好一次、T 原生只一次."""
+        head = "\n\n".join(f"第一部分第{i}段：" + "数据分析结论与说明。" * 40 for i in range(26))
+        comp, client = _make()
+        adapter, native_sent, _edits = _frame_adapter(monkeypatch, comp, client)
+        await _p_a_h(comp, head=head)
+        await _progress(comp, P_LINE)
+        failed = _fail_once_on(client, BIG_TAIL[:40])
+        r = await adapter.send(
+            CHAT, BIG_TAIL, metadata={"expect_edits": True, "reply_to_message_id": U1})
+        assert failed == ["card1"]
+        assert r is not None and r.success
+        assert comp._states[CHAT].degraded
+        natives = [n[1] for n in native_sent]
+        card = client.cards["card1"]["content"] or ""
+        assert head not in card  # 前提：卡上预览放不下 H 全文
+        assert _full_count(natives + [card], head) == 1
+        assert _full_count(natives, BIG_TAIL) == 1
+        assert natives == [head, BIG_TAIL]  # 插件补 H，随后宿主补发本帧 T
+        assert client.violations == []
+
+    async def test_frame_edit_transient_failure_does_not_resend_tail(self, monkeypatch):
+        """问题 1（edit 帧路径）：T 的快照 edit 首次写卡失败 → 插件只原生补发 H，T 交宿主原生编辑."""
+        comp, client = _make()
+        adapter, native_sent, native_edits = _frame_adapter(monkeypatch, comp, client)
+        await _p_a_h(comp, head=BIG_HEAD)
+        await _progress(comp, P_LINE)
+        r0 = await _send_stream(comp, BIG_TAIL[:20])
+        assert r0 is not None and r0.success
+        failed = _fail_once_on(client, BIG_TAIL[-40:])
+        r = await adapter.edit_message(CHAT, r0.message_id, BIG_TAIL)
+        assert failed == ["card1"]
+        assert comp._states[CHAT].degraded
+        natives = [n[1] for n in native_sent]
+        card = client.cards["card1"]["content"] or ""
+        assert BIG_HEAD in card  # 限长预览已含 H 全文 → 不再原生补发 H
+        assert _full_count(natives + [card], BIG_HEAD) == 1
+        assert _full_count(natives, BIG_TAIL) == 0  # 插件不补发当前帧
+        assert [e[1] for e in native_edits] == [BIG_TAIL]  # 宿主原生回退只此一次
+        assert r is not None and r.success
+        assert client.violations == []
+
+    async def test_frame_send_persistent_failure_tail_once(self, monkeypatch):
+        """问题 1（对应 5b，卡片持续写失败，经 adapter.send）：卡上仍显示 H 全文（H 段
+        流式时已落卡）→ 不再原生补发 H；T 只由宿主原生补发一次."""
+        comp, client = _make()
+        adapter, native_sent, _edits = _frame_adapter(monkeypatch, comp, client)
+        await _p_a_h(comp)
+        await _progress(comp, P_LINE)
+        client.fail_stream.add("card1")
+        r = await adapter.send(
+            CHAT, OV_TAIL, metadata={"expect_edits": True, "reply_to_message_id": U1})
+        assert r is not None and r.success  # 宿主原生发送本帧
+        assert comp._states[CHAT].degraded
+        natives = [n[1] for n in native_sent]
+        card = client.cards["card1"]["content"] or ""
+        assert card == OV_HEAD
+        assert _full_count(natives + [card], OV_HEAD) == 1
+        assert _full_count(natives, OV_TAIL) == 1
+        assert natives == [OV_TAIL]
+
+    async def test_frame_landed_full_text_reports_success_no_native(self, monkeypatch):
+        """全文已完整落卡（第 4 轮测试 5，经 adapter.send）：帧报成功，不原生补发任何内容."""
+        comp, client = _make()
+        adapter, native_sent, _edits = _frame_adapter(monkeypatch, comp, client)
+        await _p_a_h(comp)
+        await _progress(comp, P_LINE)
+        failed = _fail_once_on(client, OV_TAIL)
+        r = await adapter.send(
+            CHAT, OV_TAIL, metadata={"expect_edits": True, "reply_to_message_id": U1})
+        assert failed == ["card1"]
+        assert r is not None and r.success and r.message_id == "om_msg_card1"
+        assert client.cards["card1"]["content"] == f"{OV_HEAD}\n{OV_TAIL}"
+        assert native_sent == []
+
+    async def test_watchdog_seal_overflow_delivers_full_text_natively(self):
+        """问题 1 非帧路径对照：看门狗收口、回拼全文超单卡上限未落卡 → 原生补发全文（行为不变）."""
+        native = _NativeRec()
+        comp, client = _make(native=native)
+        await _p_a_h(comp, head=BIG_HEAD)
+        await _progress(comp, P_LINE)
+        await _segment(comp, BIG_TAIL, final=False)
+        st = comp._states[CHAT]
+        st.last_activity = time.monotonic() - (engine_mod._TURN_OPEN_IDLE_CAP_SEC + 60.0)
+        comp._watchdog_due(CHAT, st.card_id, st.turn_id)
+        await _settle()
+        assert st.finalized
+        assert len(native.calls) == 1
+        assert native.calls[0][1] == f"{BIG_HEAD}\n{BIG_TAIL}"
+        assert client.violations == []
+
+    async def test_rejoined_continuation_first_card_panel_clean(self):
+        """问题 2：回拼后超 29K 切续卡 → 首卡最终面板不含已回拼长段摘要行，各卡 ≤ 29K."""
+        comp, client = _make()
+        await _p_a_h(comp, head=BIG_HEAD)
+        await _progress(comp, P_LINE)
+        await _segment(comp, BIG_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        assert len(client.order) >= 2
+        assert "".join(_card_texts(client)) == f"{BIG_HEAD}\n{BIG_TAIL}"
+        for cid in client.order:
+            assert "第一部分" not in _panel_rows(client, cid)
+            assert _card_serialized_size(client.final_card_json(cid)) <= _CARD_HARD_BYTE_LIMIT
+        assert "北京天气" in _panel_rows(client, client.order[0])
+        assert client.violations == []
+
+    @pytest.mark.parametrize("frame", ["💬 第一部分：内容", "第一部分：内容"])
+    async def test_overwritten_head_row_still_rejoined(self, frame):
+        """问题 3：H 入面板后被同前缀短 💬 行 / CH_INTERIM 行原地覆盖 → 回合终点 H 全文仍在正文、不重复."""
+        comp, client = _make()
+        await _p_a_h(comp)
+        meta = {"_interim_send": True}
+        cls = classify_send(frame, meta)
+        assert cls.channel == ("progress" if frame.startswith("💬") else "interim")
+        await comp.handle_send(CHAT, frame, None, meta, cls)  # 刷出 💬 H 后经合并器原地覆盖
+        st = comp._states[CHAT]
+        assert f"💬 {OV_HEAD}" not in st.status_lines
+        await _segment(comp, OV_TAIL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        assert content.count(OV_HEAD) == 1
+        assert len(client.order) == 1 and client.violations == []
+
+    async def test_tail_row_removed_after_rejoin_with_trailing_tool(self):
+        """问题 4：P → A → H → 重送旧 P → T → TOOL3 → 收口：正文 H\\nT，面板不含 💬 T."""
+        comp, client = _make()
+        await _p_a_h(comp)
+        await _progress(comp, P_LINE)
+        await _segment(comp, OV_TAIL)
+        await _progress(comp, TOOL3)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        content = client.cards["card1"]["content"]
+        assert content == f"{OV_HEAD}\n{OV_TAIL}"
+        assert content.count(OV_TAIL) == 1
+        panel = _panel_rows(client, "card1")
+        assert "第一部分" not in panel
+        assert "第二部分" not in panel
+        assert "北京明天预报" in panel
+        assert len(client.order) == 1 and client.violations == []
+
+    async def test_short_commentary_tool_conclusion_single_card(self):
+        """对照：普通短说明 + 工具 + 结论 → 仍只有一张卡、正文只有结论、无原生发送."""
+        native = _NativeRec()
+        comp, client = _make(native=native)
+        await comp.begin_turn(CHAT, U1)
+        await _segment(comp, SEG1)
+        await _progress(comp, TOOL1)
+        await _segment(comp, FINAL)
+        await comp.end_turn(CHAT, U1, SUCCESS)
+        assert len(client.order) == 1
+        assert client.cards["card1"]["content"] == FINAL
+        assert SEG1 in _panel_rows(client, "card1")
+        assert native.calls == []
+
 
 # ── B：迟到终值只对同一回合已展示的正文去重 ─────────────────────────────
 def _ledger_adapter(monkeypatch, comp):
@@ -1388,6 +1946,35 @@ def _ledger_adapter(monkeypatch, comp):
     adapter = FeishuStreamingAdapter.__new__(FeishuStreamingAdapter)
     adapter._composer = comp
     return adapter, seen
+
+
+def _ledger_adapter_with_native(monkeypatch, comp, client):
+    """宿主 send_final_ledgered + 真实 adapter.send 替身：未消费时落到原生 super().send."""
+    from hermes_lark_streaming.plugin.adapter import FeishuStreamingAdapter
+
+    base = FeishuStreamingAdapter.__mro__[1]
+
+    async def _fake_ledgered(self, event, session_key, text_content, metadata, *, reply_to,
+                             is_ephemeral_response=False):
+        self._test_seen.append(engine_mod.HOST_FINAL_TURN_ID.get())
+        return await self.send(event.source.chat_id, text_content, reply_to=reply_to, metadata=metadata)
+
+    async def _fake_native_send(self, chat_id, content, reply_to=None, metadata=None):
+        self._test_native_sent.append((chat_id, content, reply_to, metadata))
+        return SimpleNamespace(success=True, message_id=f"om_native_{len(self._test_native_sent)}")
+
+    monkeypatch.setattr(base, "send_final_ledgered", _fake_ledgered, raising=False)
+    monkeypatch.setattr(base, "send", _fake_native_send, raising=False)
+    adapter = FeishuStreamingAdapter.__new__(FeishuStreamingAdapter)
+    adapter._composer = comp
+    adapter._card_config = SimpleNamespace(oneshot_cards=True)
+    adapter._card_client = client
+    adapter._inbound_anchor = {}
+    adapter._inbound_thread = {}
+    adapter._inbound_event_kind = {}
+    adapter._test_seen = []
+    adapter._test_native_sent = []
+    return adapter, adapter._test_seen, adapter._test_native_sent
 
 
 class TestLateFinalTurnIdentity:
@@ -1421,22 +2008,122 @@ class TestLateFinalTurnIdentity:
         assert len(client.order) == 2 and client.footer_cards() == ["card1", "card2"]
         assert client.cards["card1"]["content"] == "收到" and client.violations == []
 
-    async def test_same_body_dedup_only_within_same_turn(self):
-        """回合全部结束后：身份 = A（A 卡已展示）→ 去重成功；身份 = B（B 卡未展示）→ 原生，不报成功."""
-        native = _NativeRec()
-        comp, client = _make(native=native)
+    async def test_same_body_dedup_only_within_same_turn(self, monkeypatch):
+        """回合全部结束后：身份与当前卡冲突（A=U1 vs 当前 B=U2）→ 不查历史缓存、交原生；
+        同回合未展示正文 → 交原生；明确同回合且当前卡已展示同文（SEG_B）→ 去重."""
+        comp, client = _make()
         await self._chain(comp)
         await comp.end_turn(CHAT, U1, SUCCESS, session_key=SK)
-        token = engine_mod.HOST_FINAL_TURN_ID.set(U1)
-        try:
-            r = await _final_send(comp, "收到", reply=U1)
-        finally:
-            engine_mod.HOST_FINAL_TURN_ID.reset(token)
-        assert r is not None and r.success and client.reopen_calls == []
-        token = engine_mod.HOST_FINAL_TURN_ID.set(U2)
-        try:
-            r = await _final_send(comp, "收到", reply=U1)
-        finally:
-            engine_mod.HOST_FINAL_TURN_ID.reset(token)
-        assert r is None  # 跨回合同文不去重：交 adapter 原生发送
+        adapter, seen, native_sent = _ledger_adapter_with_native(monkeypatch, comp, client)
+        # 身份 = A（U1），与当前卡 B（U2）冲突：即使 A 卡曾展示「收到」，也不得据历史缓存吞掉
+        ev_a = SimpleNamespace(message_id=U1, ledger_message_id=U1,
+                               source=SimpleNamespace(chat_id=CHAT, thread_id=None))
+        r_a = await adapter.send_final_ledgered(ev_a, SK, "收到", {"notify": True}, reply_to=U1)
+        assert r_a is not None and r_a.success
+        assert len(native_sent) == 1 and native_sent[-1][1] == "收到"
         assert client.cards["card2"]["content"] == SEG_B
+        # 身份 = B（U2），但 B 卡实际展示的是 SEG_B 而非「收到」：交原生
+        ev_b = SimpleNamespace(message_id=U1, ledger_message_id=U2,
+                               source=SimpleNamespace(chat_id=CHAT, thread_id=None))
+        r_b = await adapter.send_final_ledgered(ev_b, SK, "收到", {"notify": True}, reply_to=U1)
+        assert r_b is not None and r_b.success
+        assert len(native_sent) == 2 and native_sent[-1][1] == "收到"
+        assert client.cards["card2"]["content"] == SEG_B
+        # 真正同回合对照：身份 = B（U2）且正文正是当前 B 卡已确认展示的 SEG_B → 去重
+        r_same = await adapter.send_final_ledgered(ev_b, SK, SEG_B, {"notify": True}, reply_to=U1)
+        assert r_same is not None and r_same.success and r_same.message_id == "om_msg_card2"
+        assert len(native_sent) == 2 and client.reopen_calls == []
+        assert seen == [U1, U2, U2] and engine_mod.HOST_FINAL_TURN_ID.get() is None
+
+    async def test_fallback_chain_head_id_delivers_natively(self, monkeypatch):
+        """无终端入站 ID 分支把身份回退为 U1 → 与 B 卡锚（U2）冲突，不得命中旧缓存 A；
+        交原生投递，确保用户实际看到「收到」."""
+        comp, client = _make()
+        await self._chain(comp)
+        assert client.cards["card1"]["content"] == "收到"
+        assert client.cards["card2"]["content"] == SEG_B
+        adapter, seen, native_sent = _ledger_adapter_with_native(monkeypatch, comp, client)
+        # 无 ledger_message_id：adapter.send_final_ledgered 回退到 event.message_id = U1
+        event = SimpleNamespace(message_id=U1,
+                                source=SimpleNamespace(chat_id=CHAT, thread_id=None))
+        r = await adapter.send_final_ledgered(event, SK, "收到", {"notify": True}, reply_to=U1)
+        assert seen == [U1] and engine_mod.HOST_FINAL_TURN_ID.get() is None
+        assert r is not None and r.success
+        assert client.cards["card2"]["content"] == SEG_B  # B 卡未被错改
+        assert client.reopen_calls == []
+        assert len(native_sent) == 1 and native_sent[0][1] == "收到"  # 用户实际收到原生消息
+
+    async def test_unanchored_card_and_missing_turn_id_deliver_natively(self, monkeypatch):
+        """无卡锚、ID 缺失、仅有链首引用均不得确认去重 → 交原生投递；明确同回合对照仍可去重."""
+        # 1) 无卡锚（未接回合钩子封卡）
+        comp1, client1 = _make()
+        adapter1, _seen1, native1 = _ledger_adapter_with_native(monkeypatch, comp1, client1)
+        r0 = await _send_stream(comp1, "收到", reply=U1)
+        await _edit(comp1, r0.message_id, "收到", final=True)
+        assert comp1._states[CHAT].turn_anchor == ""
+        assert client1.cards["card1"]["content"] == "收到"
+        ev_u2 = SimpleNamespace(message_id=U2, ledger_message_id=U2,
+                                source=SimpleNamespace(chat_id=CHAT, thread_id=None))
+        r1 = await adapter1.send_final_ledgered(ev_u2, SK, "收到", {"notify": True}, reply_to=U2)
+        assert r1 is not None and r1.success
+        assert len(native1) == 1 and native1[0][1] == "收到"
+
+        # 2) 无卡锚（回合钩子入站消息 id 缺失）
+        comp2, client2 = _make()
+        adapter2, _seen2, native2 = _ledger_adapter_with_native(monkeypatch, comp2, client2)
+        await comp2.begin_turn(CHAT, "")
+        await _segment(comp2, "收到", reply=U1)
+        await comp2.end_turn(CHAT, "", SUCCESS)
+        assert comp2._states[CHAT].turn_anchor == ""
+        r2 = await adapter2.send(CHAT, "收到", reply_to=U1, metadata={"notify": True})
+        assert r2 is not None and r2.success
+        assert len(native2) == 1 and native2[0][1] == "收到"
+
+        # 3) 有卡锚但 ID 缺失（未走 send_final_ledgered）→ 交原生；明确同回合对照 → 去重
+        comp3, client3 = _make()
+        adapter3, _seen3, native3 = _ledger_adapter_with_native(monkeypatch, comp3, client3)
+        await comp3.begin_turn(CHAT, U1, session_key=SK)
+        await _segment(comp3, "收到", reply=U1)
+        await comp3.end_turn(CHAT, U1, SUCCESS, session_key=SK)
+        assert client3.cards["card1"]["content"] == "收到"
+        r3 = await adapter3.send(CHAT, "收到", reply_to=U1, metadata={"notify": True})
+        assert r3 is not None and r3.success
+        assert len(native3) == 1 and native3[0][1] == "收到"
+        ev_u1 = SimpleNamespace(message_id=U1, ledger_message_id=U1,
+                                source=SimpleNamespace(chat_id=CHAT, thread_id=None))
+        r3_dup = await adapter3.send_final_ledgered(ev_u1, SK, "收到", {"notify": True}, reply_to=U1)
+        assert r3_dup is not None and r3_dup.success and r3_dup.message_id == "om_msg_card1"
+        assert len(native3) == 1 and client3.reopen_calls == []
+
+        # 4) 排队链进行中、只有链首引用（无终值身份）且当前卡已显示同文 → 不去重不假改写，交原生
+        comp4, client4 = _make()
+        adapter4, _seen4, native4 = _ledger_adapter_with_native(monkeypatch, comp4, client4)
+        await comp4.begin_turn(CHAT, U1, session_key=SK)
+        await _segment(comp4, "收到", reply=U1)
+        await comp4.begin_turn(CHAT, U2, session_key=SK)
+        await _segment(comp4, "收到", reply=U2)
+        await comp4.end_turn(CHAT, U2, SUCCESS, session_key=SK)
+        assert client4.cards["card2"]["content"] == "收到"
+        r4 = await adapter4.send(CHAT, "收到", reply_to=U1, metadata={"notify": True})
+        assert r4 is not None and r4.success
+        assert len(native4) == 1 and native4[0][1] == "收到"
+        assert client4.reopen_calls == []
+
+    async def test_unsent_logical_buffer_not_treated_as_displayed(self, monkeypatch):
+        """仅写入逻辑缓冲而尚未确认发出到飞书卡片的正文不得当已展示去重 → 交原生投递."""
+        comp, client = _make()
+        adapter, _seen, native_sent = _ledger_adapter_with_native(monkeypatch, comp, client)
+        await comp.begin_turn(CHAT, U1, session_key=SK)
+        await _segment(comp, SEG_B, reply=U1)
+        await comp.end_turn(CHAT, U1, SUCCESS, session_key=SK)
+        st = comp._states[CHAT]
+        assert st.last_streamed_answer == SEG_B and client.cards["card1"]["content"] == SEG_B
+        # 模拟逻辑缓冲/answer_text 含未确认发出的新正文，而实际发出到卡上的仍是旧文 SEG_B
+        st.logical_body = "收到"
+        st.answer_text = "收到"
+        ev = SimpleNamespace(message_id=U1, ledger_message_id=U1,
+                             source=SimpleNamespace(chat_id=CHAT, thread_id=None))
+        r = await adapter.send_final_ledgered(ev, SK, "收到", {"notify": True}, reply_to=U1)
+        assert r is not None and r.success
+        assert client.cards["card1"]["content"] == SEG_B
+        assert len(native_sent) == 1 and native_sent[0][1] == "收到"

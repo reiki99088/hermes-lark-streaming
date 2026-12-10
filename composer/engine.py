@@ -93,14 +93,14 @@ _PENDING_STATUS_MAX = 64
 # v2.2.0（一轮一卡）：宿主溢出切分前段下限。官方飞书适配器 MAX_MESSAGE_LENGTH=8000、
 # message_len_fn=len（码点），流式消费者超限时把前段以 finalize edit 封住、余下另发
 # 新消息（stream_consumer._seal_overflow_heads：切点 ≥ cp_budget//2 ≈3,950 字）。
-# 第 3 轮（审计 A）：该路径在适配器层与「工具边界段尾 + 新段」同形、无显式标记，
-# 运行中一律按新段处理；回合终点对「前段后无明确段边界（工具行/clarify）、且前段 ≥ 本阈值」的
-# 归属不明链回拼全文（_rejoin_overflow_heads）——短于本阈值的前段按宿主不变量
-# 不可能是溢出切分前段，确定不拼。
+# 该路径在适配器层与「工具边界段尾 + 新段」同形、无显式标记，运行中一律按新段处理。
+# 第 4 轮：不再猜测前段之后有无工具边界——被冲出正文、≥ 本阈值的段在任何收口路径
+# 都回拼全文（_rejoin_overflow_heads）；短于本阈值的段按宿主不变量不可能是溢出
+# 切分前段，按 v2.2.0 设计留在面板。
 _OVERFLOW_HEAD_MIN_CHARS = 3000
 # 宿主只在「前段 + 余下」超过 safe_limit（8000 − 光标 − 100 ≈ 7,898 码点，
-# stream_consumer.py:686/948）时才切分，余下只会继续增长 → 链上前段 + 终点正文
-# 合计不足本下限（保守取前段下限的 2 倍）时确定不是溢出切分，不回拼。
+# stream_consumer.py:686/948）时才切分，余下只会继续增长 → 长段与其后继段（紧接着
+# 替换它的那一段）合计不足本下限（保守取前段下限的 2 倍）时确定不是溢出切分，不回拼。
 _OVERFLOW_MIN_TOTAL_CHARS = 2 * _OVERFLOW_HEAD_MIN_CHARS
 # 每 chat 记录的未闭合回合起点上限（钩子丢失时防无界增长）。
 _OPEN_TURNS_MAX = 8
@@ -119,9 +119,6 @@ _TURN_OPEN_IDLE_CAP_SEC = 1800.0
 _LANE_SEP = "\x1f"
 # 入站消息 id → 会话 key 映射上限（LRU 淘汰最旧一半；锚点路由用）。
 _ANCHOR_SESSIONS_MAX = 512
-# 同一回合链（排队 follow-up）近期封卡正文记忆条数（迟到终值去重，审计 #1；
-# 第 3 轮按回合身份分键，见 _late_final）。
-_RECENT_BODIES_MAX = 8
 # v2.2.0 第 3 轮（审计 B）：宿主终值投递（BasePlatformAdapter.send_final_ledgered）的
 # 回合身份 = event.ledger_message_id（排队链的终端入站消息 id，run_turn.py:222）或
 # event.message_id。由 adapter 覆写的 send_final_ledgered 在调用期间设置，
@@ -240,11 +237,11 @@ class CardTurnState:
     # 正文超限时实际上传的限长预览（None = 上传全文）；状态 answer_text 恒存全文（审计 #4/#5）。
     body_preview: str | None = None
     cont_parts: list[str] = field(default_factory=list)  # 前序各卡承载的正文原文（顺序拼接 = carried_text）
-    # 最近一次正文帧之后出现明确段边界（工具行 / clarify；第 3 轮起 💬 中继、心跳、插话不算）。
-    seg_activity: bool = False
-    # 第 3 轮（审计 A）：归属不明的前段链（前段后无面板活动即另发新消息、且前段可能是
-    # 宿主溢出切分前段）——(前段逻辑全文, 入面板的说明行)；回合终点回拼全文。
-    amb_heads: list[tuple[str, str]] = field(default_factory=list)
+    # 第 4 轮：本回合被新段冲出正文的各段（按时间顺序）——(段逻辑全文, 入面板的说明行)。
+    # 不再猜测其后是否有工具边界：任何收口路径都据此把可能是宿主溢出切分前段的长段
+    # 全文放回正文（_rejoin_overflow_heads）；只在回拼决定落入正文状态后清空，
+    # 后续段边界/工具行/clarify/进度重送都不清空；新回合建卡时重置。
+    pushed_segments: list[tuple[str, str]] = field(default_factory=list)
     fallback_row: str = ""            # 封卡兜底从面板移作正文的说明行（审计 #1）
 
 
@@ -330,8 +327,6 @@ class FrameComposer:
         self._chat_lanes: dict[str, dict[str, str]] = {}
         self._slot_threads: dict[str, str] = {}      # 槽位 → 回合所在话题（thread_id）
         self._anchor_sessions: dict[str, str] = {}   # 入站消息 id → 宿主 session key
-        # 槽位 → 近期封卡正文（归一化）：迟到终值去重（审计 #1）。
-        self._recent_bodies: dict[str, list[tuple[str, str]]] = {}  # (回合锚, 归一化正文)
         # v2.0.7：reasoning 流回灌的线程安全入口需要事件循环引用 ——
         # 构造期若已在 loop 内则直接捕获，否则首个 async 帧入口补捕获。
         try:
@@ -748,7 +743,9 @@ class FrameComposer:
                 self._degrade(chat_id, "send", exc)
                 # v2.0.32（P0-2）：降级瞬间把远端卡优雅收口（footer+关流式），
                 # 消灭「降级后远端卡永久流式态」跑马灯。
-                sealed = await self._seal_degraded_card(chat_id)
+                # 第 5 轮（问题 1）：正文帧（返回 None 时宿主原生补发本帧）只补卡上缺少的长前段。
+                sealed = await self._seal_degraded_card(
+                    chat_id, frame=cls.channel in (CH_STREAM, CH_FINAL))
                 if sealed and cls.channel in (CH_STREAM, CH_FINAL):
                     st = self._states.get(chat_id)
                     # 第 2 轮（审计 #1/#3/#4）：只有本帧内容确已落卡才报成功，
@@ -969,7 +966,8 @@ class FrameComposer:
             except Exception as exc:  # noqa: BLE001 — 降级红线：任何失败走原生
                 self._degrade(chat_id, "edit", exc)
                 # v2.0.32（P0-2）：同 send 降级路径——远端卡优雅收口。
-                if await self._seal_degraded_card(chat_id):
+                # 第 5 轮（问题 1）：正文快照 edit 同 send 帧路径规则（心跳 edit 不是正文帧）。
+                if await self._seal_degraded_card(chat_id, frame=not _is_notice_text(content)):
                     st = self._states.get(chat_id)
                     if st is not None and _frame_landed(st, content):  # 第 2 轮：同 send
                         return SendResult(success=True, message_id=st.card_message_id)
@@ -1173,11 +1171,6 @@ class FrameComposer:
         多行 = O(n×m)）；归一化结果传入 _is_answer_duplicate，行为逐字等价。
         OPT-1a：新增行（urgent）同步上传；原地改写进 0.2s 尾沿合并。
         """
-        # v2.2.0：已收口段的待入面板说明先入面板（排在本次工具/思考行之前，
-        # 面板时序 = 说明 → 工具）；relay 中继的同文 💬 回声不再重复入面板。
-        if any(_is_boundary_line(ln) for ln in lines):
-            st.seg_activity = True  # 第 3 轮（审计 A）：只有工具行算明确段边界（💬/心跳不算）
-        flushed = self._flush_pending_commentary(st)
         # OPT-2：每次 absorb 归一化一次 answer（旧：每行一次）。
         answer_norm = " ".join((st.answer_text or "").split())
         fresh = [
@@ -1186,11 +1179,16 @@ class FrameComposer:
             and not self._is_commentary_echo(st, ln)
         ]
         if not fresh:
-            if flushed:
-                await self._queue_panel_flush(st, urgent=True)
             return
+        probe = _merge_progress_lines(st.status_lines, fresh)
+        if probe is None:
+            return
+        # v2.2.0：仅当确有新增面板行时，先把已收口段的待入面板说明入面板（排在
+        # 本次新工具/思考行之前，面板时序 = 说明 → 工具）；旧快照重复或同一工具
+        # 的原地进度更新不刷出待入面板说明，也不构成新工具边界。
+        flushed = self._flush_pending_commentary(st) if len(probe) > len(st.status_lines) else False
         old_lines = st.status_lines
-        merged = _merge_progress_lines(old_lines, fresh)
+        merged = _merge_progress_lines(old_lines, fresh) if flushed else probe
         if merged is None:
             if flushed:
                 await self._queue_panel_flush(st, urgent=True)
@@ -1348,8 +1346,7 @@ class FrameComposer:
         st.carried_text = ""
         st.cont_parts = []
         st.body_preview = None
-        st.seg_activity = False
-        st.amb_heads = []
+        st.pushed_segments = []
         st.fallback_row = ""
         st.answer_text = ""
         st.seq = 0
@@ -1591,22 +1588,23 @@ class FrameComposer:
         # emoji 通报（⏳/💾 等）保持原样独立行。
         if not _EMOJI_RE.match(text):
             text = f"{_THINKING_PREFIX} {text}"
-        # v2.2.0：已收口段的待入面板说明先入面板（时序在本行之前）。
-        flushed = self._flush_pending_commentary(st)
         lines = split_progress_segments(text) or ([text] if text else [])
-        if any(_is_boundary_line(ln) for ln in lines):
-            st.seg_activity = True  # 第 3 轮（审计 A）：只有工具行算明确段边界
-        old_len = len(st.status_lines)
-        merged = _merge_progress_lines(st.status_lines, lines)
+        probe = _merge_progress_lines(st.status_lines, lines)
+        if probe is None:
+            return SendResult(success=True, message_id=st.card_message_id)
+        # v2.2.0：仅当确有新增面板行时，已收口段的待入面板说明先入面板（时序在本行之前）。
+        flushed = self._flush_pending_commentary(st) if len(probe) > len(st.status_lines) else False
+        old_lines = st.status_lines
+        merged = _merge_progress_lines(old_lines, lines) if flushed else probe
         if merged is None:
             if flushed:
                 await self._queue_panel_flush(st, urgent=True)
             return SendResult(success=True, message_id=st.card_message_id)
-        new_times = _reconcile_line_times(st.status_lines, st.line_times, merged)
+        new_times = _reconcile_line_times(old_lines, st.line_times, merged)
         st.status_lines = merged
         st.line_times = new_times
         # OPT-1a：新增行即时上传；思考增长类原地改写 → 尾沿合并（0.2s 窗口）。
-        await self._queue_panel_flush(st, urgent=flushed or len(merged) > old_len)
+        await self._queue_panel_flush(st, urgent=flushed or len(merged) > len(old_lines))
         return SendResult(success=True, message_id=st.card_message_id)
 
     async def _on_final_send(
@@ -1667,51 +1665,50 @@ class FrameComposer:
         self, st: CardTurnState, content: str, *, turn_id: str | None = None,
         reply_to: str | None = None,
     ) -> SendResult | None:
-        """已封卡状态收到 CH_FINAL（审计 #1：最终回复永不静默丢失）.
+        """已封卡状态收到 CH_FINAL（审计 #1/B：最终回复永不静默丢失）.
 
         真实调用顺序（宿主 run_turn._run_agent_queued_followup）：外层回合 A 进行
         中排队的 follow-up B 由同一 handler 递归运行，B 的起点/终点钩子先触发
         （B 卡随 end_turn(B) 封口），之后外层 base.py 才 _send_final_text(event=A)
         投递尚未流式送达的终值（reply_to = A 的锚点）。
-        - 与**同一回合**（回合身份相同）已确认展示在该回合卡上的正文相同（宿主
-          重投/幂等）→ 只补缺失的定稿阶段，返回成功；
-        - 回合链仍在进行（A 未到终点）且内容不同 → 这是链末回合的迟到终值：
-          重开流式把正文更新进原卡（体积放得下才更新）；
-        - 其余（更新失败/放不下/回合已全部结束后的不同文本/身份明确属于另一回合）
-          → None：调用方走原生发送。绝不在未展示的情况下返回成功。
-
-        第 3 轮（审计 B）：回合身份 ``turn_id`` = 宿主终值投递的 ledger 身份
-        （排队链为终端入站消息 id，即 B 的回合锚）。跨回合正文相同一律不去重——
-        A 已展示「收到」、B 卡封着说明时，B 的终值「收到」必须写进 B 卡。身份未知
-        （非 send_final_ledgered 投递）时仅当本卡回合锚 == 终值引用锚才视为同一
-        回合；未接回合钩子的旧语义（回合锚为空，一次 finalize 一张卡）不变。
+        - 仅当当前会话的当前卡有明确回合锚、终值携带同一回合身份（``ident == anchor``）
+          且当前卡已实际确认发出同文（``_displayed_body``，不以未发出的逻辑缓冲或
+          历史回合缓存为准）时，才判定为同回合重复并补齐缺失定稿阶段；
+        - 无卡锚、终值身份与当前卡锚冲突（如缺 ``ledger_message_id`` 回退到链首 U1）、
+          或身份缺失且无法证明归属时，绝不据旧缓存确认成功，返回 None 交原生投递；
+        - 回合链仍在进行（外层未到终点）、未与当前卡锚冲突且内容尚未在当前卡展示时，
+          重开流式把正文写入当前卡（体积放得下且非续卡链才更新，失败交原生）。
         """
         text = content or ""
+        if not text.strip():
+            return await self._finalize(st, "")
         try:
             clean, _reasoning = _extract_reasoning_block(text)
         except Exception:  # noqa: BLE001
             clean = text
         norm = _norm_text(clean)
+        if not norm:
+            return None
         ident = str(turn_id or "").strip()
-        anchor = st.turn_anchor or ""
+        anchor = (st.turn_anchor or "").strip()
         if not anchor:
-            same_turn = True
-        elif ident:
-            same_turn = anchor == ident
-        else:
-            same_turn = anchor == str(reply_to or "").strip()
-        shown: set[str] = set()
-        if same_turn:
-            shown |= {_norm_text(_strip_cont_marker(st.answer_text or "")), _norm_text(st.logical_body or "")}
-        key = ident or (anchor if same_turn else "")
-        if key:
-            shown |= {body for owner, body in self._recent_bodies.get(st.chat_id, []) if owner == key}
-        shown.discard("")
-        if not norm or norm in shown:
-            return await self._finalize(st, "")
-        if ident and anchor and anchor != ident:
+            _logger.info(
+                "composer: late final on unanchored card (chat=%s card=%s) — native delivery",
+                st.chat_id[:12], str(st.card_id)[:12],
+            )
+            return None
+        if ident and ident != anchor:
             _logger.info(
                 "composer: late final of another turn (chat=%s card=%s) — native delivery",
+                st.chat_id[:12], str(st.card_id)[:12],
+            )
+            return None
+        displayed = _norm_text(_displayed_body(st))
+        if ident and ident == anchor and displayed and norm == displayed:
+            return await self._finalize(st, "")
+        if not ident and displayed and norm == displayed:
+            _logger.info(
+                "composer: late final without turn id matches sealed card (chat=%s card=%s) — native delivery",
                 st.chat_id[:12], str(st.card_id)[:12],
             )
             return None
@@ -1766,26 +1763,11 @@ class FrameComposer:
                         expanded=self._panel_expanded())
         finally:
             await _close_streaming(client, st)
-        self._remember_body(st)
         _logger.info(
             "composer: late final written into sealed card chat=%s card=%s len=%d",
             st.chat_id[:12], str(st.card_id)[:12], len(body),
         )
         return SendResult(success=True, message_id=st.card_message_id)
-
-    def _remember_body(self, st: CardTurnState) -> None:
-        """记下本回合链封卡正文（迟到终值去重用；新回合链起点清零）.
-
-        第 3 轮（审计 B）：按 (回合锚, 正文) 记录——只对同一回合已确认展示的正文去重。
-        """
-        norm = _norm_text(st.logical_body or _strip_cont_marker(st.answer_text or ""))
-        if not norm:
-            return
-        bodies = self._recent_bodies.setdefault(st.chat_id, [])
-        entry = (st.turn_anchor or "", norm)
-        if entry not in bodies:
-            bodies.append(entry)
-            del bodies[:-_RECENT_BODIES_MAX]
 
     async def _patch_status(self, st: CardTurnState, *, _fit: bool = True) -> None:
         client = self._get_client()
@@ -1794,7 +1776,9 @@ class FrameComposer:
         if _fit:
             # v2.2.0：正文使整卡超硬阈值时先切出续卡（续卡封口路径以 _fit=False
             # 复用本方法上传前序卡面板，不递归）。
-            await self._ensure_body_fits(st)
+            # 第 5 轮（问题 2）：本方法即「面板待上传」（_flush_panel_now 已先清 panel_dirty）
+            # ——此处切续卡时前序卡须以当前面板收口（如回合终点已移除的回拼长段说明行）。
+            await self._ensure_body_fits(st, panel_pending=True)
         # OPT-5：发往卡片的视图过流式 markdown 卫生化（oneshot 卡 special.py
         # 同款待遇）。状态缓冲恒存原文——面板标题/耗时表键/合并语义都按原文。
         answer_view = md_hygiene_cached(self._body_view(st), st.answer_md_cache)
@@ -1956,8 +1940,6 @@ class FrameComposer:
         self._slot_threads[chat_id] = str(thread_id or "").strip()
         async with self._chat_lock(chat_id):
             turns = self._open_turns.setdefault(chat_id, {})
-            if not turns:
-                self._recent_bodies.pop(chat_id, None)  # 新回合链：迟到终值去重表清零
             turns[mid] = time.monotonic()
             while len(turns) > _OPEN_TURNS_MAX:
                 turns.pop(min(turns, key=turns.__getitem__), None)
@@ -2049,7 +2031,6 @@ class FrameComposer:
             if row in st.status_lines:
                 return False
             try:
-                # 第 3 轮（审计 A）：插话不是段边界（不置 seg_activity）。
                 self._flush_pending_commentary(st)
                 st.status_lines.append(row)
                 st.line_times.append(time.monotonic())
@@ -2077,7 +2058,8 @@ class FrameComposer:
             _drop_clarify_wait_row(st)
             st.panel_dirty = True
         st.pending_commentary = ""
-        self._rejoin_overflow_heads(st)  # 第 3 轮（审计 A）：先于任何可能失败的步骤
+        # 第 5 轮（问题 4）：「最后一段即结论」的面板行去重按回拼前的正文比较——回拼后
+        # 正文为「前段\n末段」，再拿末段说明行比较会失配、面板残留 💬 末段。
         body_norm = _norm_text(_strip_cont_marker(st.answer_text or ""))
         if body_norm and st.last_segment_row and st.last_segment_row in st.status_lines \
                 and _norm_text(st.last_segment_row[len(_THINKING_PREFIX):]) == body_norm:
@@ -2087,10 +2069,13 @@ class FrameComposer:
                 st.line_times.pop(idx)
             st.panel_dirty = True
             st.fallback_row = st.last_segment_row  # 迟到终值改写正文时放回面板（审计 #1）
+        # 第 4 轮：回合终点（正文即最终结论）回拼被冲出正文的长段；先于任何可能失败
+        # 的步骤——_finalize 失败转降级收口/原生补发时投递的同样是回拼后的全文。
+        self._rejoin_overflow_heads(st, final=True)
+        body_norm = _norm_text(_strip_cont_marker(st.answer_text or ""))
         if not body_norm:
             self._apply_body(st, self._fallback_body(st, outcome))
         await self._finalize(st, "")
-        self._remember_body(st)
 
     def _fallback_body(self, st: CardTurnState, outcome: Any = None) -> str:
         """回合终点无正文时的兜底：最后一段说明 > 最后一条 💬 行 > 结局文案."""
@@ -2162,19 +2147,23 @@ class FrameComposer:
                 st.seg_prefix = current
                 logical = self._compose_logical(st, text)
             else:
-                # 第 3 轮（审计 A）：无显式续段信号 → 新段（前段入面板）。前段后无明确
-                # 段边界（工具行/clarify）且前段够长（可能是宿主 _seal_overflow_heads
-                # 封住的前段）→ 记入归属不明链，回合终点回拼全文；否则链断开。前段
-                # 已被非边界帧（心跳/💬 中继/插话）先冲入面板时，以当前正文为前段。
+                # 无显式续段信号 → 新段（前段入面板）。第 4 轮：不再猜测前段之后是否
+                # 有工具边界——每个被冲出正文的段都按时间顺序记录（不因其后的工具行/
+                # 进度重送/clarify/心跳/插话而清空），任何收口路径由
+                # _rejoin_overflow_heads 把可能是宿主溢出切分前段的长段全文放回正文。
+                # 前段已被其他帧（工具行/心跳/💬 中继/插话）先冲入面板时，以当前正文为前段。
                 head = st.pending_commentary or ""
                 row = st.last_segment_row if self._flush_pending_commentary(st) else ""
-                if not row and current.strip() and st.last_segment_row in st.status_lines \
-                        and _norm_text(st.last_segment_row[len(_THINKING_PREFIX):]) == _norm_text(current):
-                    head, row = current, st.last_segment_row
-                if row and not st.seg_activity and len(head.strip()) >= _OVERFLOW_HEAD_MIN_CHARS:
-                    st.amb_heads.append((head, row))
-                else:
-                    st.amb_heads = []
+                if not head.strip() and current.strip():
+                    # 第 5 轮（问题 3）：前段已入面板（其说明行可能已被同前缀思考/interim
+                    # 行原地覆盖）——以被替换出正文的当前正文全文兜底记录；说明行仍在
+                    # 面板时一并关联（回拼时移除）。每次换段只记录一次，不重复。
+                    head = current
+                    if st.last_segment_row in st.status_lines and _norm_text(
+                            st.last_segment_row[len(_THINKING_PREFIX):]) == _norm_text(current):
+                        row = st.last_segment_row
+                if head.strip() and not _is_clarify_placeholder(head):
+                    st.pushed_segments.append((head, row))
                 st.seg_prefix = ""
                 logical = text
             st.pending_commentary = ""
@@ -2198,7 +2187,6 @@ class FrameComposer:
             st.pending_commentary = logical if logical.strip() else ""
         self._apply_body(st, logical)
         st.last_activity = now
-        st.seg_activity = False
         await self._stream_answer(st)
         if st.panel_dirty:
             await self._queue_panel_flush(st, urgent=True)
@@ -2206,7 +2194,6 @@ class FrameComposer:
 
     async def _on_notice_edit(self, st: CardTurnState, content: str) -> SendResult:
         """通知类 edit（长任务心跳）→ 原地替换面板里最近一条同类行，或追加."""
-        # 第 3 轮（审计 A）：心跳不是段边界（不置 seg_activity）。
         text = (content or "").strip()
         lead = text.split()[0] if text.split() else ""
         flushed = self._flush_pending_commentary(st)
@@ -2241,28 +2228,70 @@ class FrameComposer:
         anchor = (reply_to or "").strip()
         return bool(anchor and (anchor == st.card_message_id or anchor in (st.cont_message_ids or [])))
 
-    def _rejoin_overflow_heads(self, st: CardTurnState) -> bool:
-        """回合终点：归属不明链（可能是宿主溢出切分的前段）回拼进正文（审计 A）.
+    def _rejoin_overflow_heads(self, st: CardTurnState, *, final: bool = False) -> list[str]:
+        """收口：被冲出正文、可能是宿主溢出切分前段的长段全文放回正文（第 4 轮）.
 
         宿主对溢出切分按完整流式文本（_stream_ledger）记账并跳过终值重投
-        （stream_consumer.py:342-348），composer 收不到完整终值——终点必须自行
-        保证全文：正文 = 链上各前段 + 当前正文（与显式续段同一拼接格式），
-        相应说明行移出面板。正文已以链首前段开头（宿主权威全文已整体替换）则
-        不重复拼接。幂等（链用后清空）。返回是否改写了正文。
+        （stream_consumer.py:342-348），composer 收不到完整终值——收口必须自行
+        保证全文。不再猜测前段之后是否有工具边界（判错的最坏结果只是说明文字进
+        正文；静默丢内容不可接受）。对 ``st.pushed_segments``（按时间顺序）：
+
+        - 段 i 记为「可能的切分前段」：长度 ≥ _OVERFLOW_HEAD_MIN_CHARS，且不能
+          确定地排除——宿主只在「前段 + 余下」超过 safe_limit 时切分，余下只会
+          增长，故段 i 与其后继（紧接着替换它的那一段：下一条被冲出的段，或收口时
+          的正文）合计 < _OVERFLOW_MIN_TOTAL_CHARS 时确定不是切分前段，留在面板。
+          ``final=False``（降级/看门狗/孤卡/停机收口）时末段的后继可能仍在增长，
+          不作排除。
+        - 选入正文：可能的切分前段，以及其后继段（切分余下在工具边界前收口时即
+          被冲出正文，任何长度都可能是该回复的后半段）。
+        - 按时间顺序拼在当前正文之前（与显式续段同一拼接格式）；相应说明行移出
+          面板。全文已在正文中（宿主权威全文已整体替换）的段不重复拼接。
+
+        回拼决定写入正文状态（logical_body，所有后续落卡/原生补发路径都投递它）
+        后才清空记录；幂等。返回本次拼进正文的段全文（按时间顺序；空 = 未改写正文。
+        第 5 轮：帧路径据此只原生补发卡上缺少的长前段）。
         """
-        heads, st.amb_heads = st.amb_heads, []
+        segs = list(st.pushed_segments or [])
+        if not segs or st.cont_no > 1:
+            return []
         body = st.logical_body or ""
-        if not heads or not body.strip() or st.cont_no > 1:
-            return False
-        if _norm_text(body).startswith(_norm_text(heads[0][0])):
-            return False
-        if sum(len(text) for text, _row in heads) + len(body) < _OVERFLOW_MIN_TOTAL_CHARS:
-            return False  # 合计不足宿主切分阈值：确定是独立段（关闭进度时的工具前说明）
-        joined = heads[0][0]
-        for text, _row in heads[1:]:
-            joined = f"{joined}\n{text.lstrip(chr(10))}"
-        joined = f"{joined}\n{body.lstrip(chr(10))}"
-        for text, row in heads:
+        lens = [len(text) for text, _row in segs]
+
+        def _maybe_head(i: int) -> bool:
+            if len(segs[i][0].strip()) < _OVERFLOW_HEAD_MIN_CHARS:
+                return False
+            if i + 1 < len(segs):
+                succ: int | None = lens[i + 1]
+            else:
+                succ = len(body) if final else None
+            return succ is None or lens[i] + succ >= _OVERFLOW_MIN_TOTAL_CHARS
+
+        heads_flags = [_maybe_head(i) for i in range(len(segs))]
+        body_norm = _norm_text(body)
+        picked: list[tuple[str, str]] = []
+        drop: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for i, (text, row) in enumerate(segs):
+            if not (heads_flags[i] or (i > 0 and heads_flags[i - 1])):
+                continue
+            norm = _norm_text(text)
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            drop.append((text, row))
+            if norm not in body_norm:
+                picked.append((text, row))
+        st.pushed_segments = []
+        if not drop:
+            return []
+        joined = ""
+        if picked:
+            joined = picked[0][0]
+            for text, _row in picked[1:]:
+                joined = f"{joined}\n{text.lstrip(chr(10))}"
+            if body.strip():
+                joined = f"{joined}\n{body.lstrip(chr(10))}"
+        for text, row in drop:
             if row and row in st.status_lines:
                 idx = st.status_lines.index(row)
                 st.status_lines.pop(idx)
@@ -2274,13 +2303,16 @@ class FrameComposer:
             if st.last_segment_row == row:
                 st.last_segment_row = ""
         st.panel_dirty = True
+        if not picked:
+            return []  # 全文已在正文：只移除重复的面板说明行
         st.seg_prefix = ""
         self._apply_body(st, joined)
         _logger.info(
-            "composer: ambiguous overflow heads rejoined into body chat=%s card=%s heads=%d len=%d",
-            st.chat_id[:12], str(st.card_id)[:12], len(heads), len(joined),
+            "composer: pushed-out long segments rejoined into body chat=%s card=%s segs=%d "
+            "len=%d final=%s",
+            st.chat_id[:12], str(st.card_id)[:12], len(picked), len(joined), final,
         )
-        return True
+        return [text for text, _row in picked]
 
     def _compose_logical(self, st: CardTurnState, snapshot: str) -> str:
         """段快照 → 正文逻辑全文（溢出续段前缀 + 本段快照）."""
@@ -2447,7 +2479,9 @@ class FrameComposer:
             head = head + open_fence_closer(head)
         return marker + head.rstrip("\n") + note
 
-    async def _ensure_body_fits(self, st: CardTurnState, *, commit: bool | None = None) -> None:
+    async def _ensure_body_fits(
+        self, st: CardTurnState, *, commit: bool | None = None, panel_pending: bool = False,
+    ) -> None:
         """正文使整卡超限时：提交续卡链（commit）或改传限长预览（未提交）.
 
         ``commit=None``：宿主回合进行中（钩子模式）→ 不提交，正文用途未定（可能
@@ -2486,11 +2520,14 @@ class FrameComposer:
             if not head.strip() or not rest.strip():
                 raise _CardOverflow(
                     f"card body over limit and no safe split point (card={str(st.card_id)[:12]})")
-            await self._roll_continuation(st, marker + head, head, rest_src)
+            await self._roll_continuation(
+                st, marker + head, head, rest_src, panel_pending=panel_pending)
+            panel_pending = False  # 续卡面板由切卡后的状态自行跟踪
         raise _CardOverflow(f"continuation roll limit reached (chat={st.chat_id[:12]})")
 
     async def _roll_continuation(
         self, st: CardTurnState, head_body: str, head_raw: str, rest_src: str,
+        *, panel_pending: bool = False,
     ) -> None:
         """当前卡写到切点后封口（无页脚），续卡承接余下正文.
 
@@ -2541,7 +2578,9 @@ class FrameComposer:
         old.footer_sealed = False
         old.footer_add_attempted = False
         old.streaming_closed = False
-        old_panel_dirty = st.panel_dirty
+        # 第 5 轮（问题 2）：经 _patch_status 切卡时面板改动尚未上传（panel_dirty 已被
+        # _flush_panel_now 先行清除），同样视为前序卡面板待更新。
+        old_panel_dirty = st.panel_dirty or panel_pending
         if st.card_message_id:
             st.cont_message_ids.append(st.card_message_id)
         st.card_id = new_card_id
@@ -2678,7 +2717,6 @@ class FrameComposer:
             st.paused = True
             st.resume_base = st.answer_text
             # v2.2.0：clarify 前已收口的说明段先入面板（时序在暂停行之前）。
-            st.seg_activity = True  # 第 2 轮（审计 #8）
             self._flush_pending_commentary(st)
             row = _clarify_wait_row()
             if row not in st.status_lines:
@@ -2758,7 +2796,9 @@ class FrameComposer:
             chat_id, where, exc,
         )
 
-    async def _seal_degraded_card(self, chat_id: str, *, native_on_loss: bool = False) -> bool:
+    async def _seal_degraded_card(
+        self, chat_id: str, *, native_on_loss: bool = False, frame: bool = False,
+    ) -> bool:
         """v2.0.32（审计 P0-2）：降级瞬间优雅收口远端卡（跑马灯永挂根治）.
 
         事故实证（11-07 12:11:08 / 15:18:35）：200850 撞墙 → _degrade 只置本端
@@ -2771,7 +2811,8 @@ class FrameComposer:
         st = self._states.get(chat_id)
         if st is None or not st.card_id:
             return False  # 占位/无卡降级（如 client 缺失）无远端卡可收口
-        sealed = await self._seal_live_card(st, native_on_loss=native_on_loss, fill_empty=native_on_loss)
+        sealed = await self._seal_live_card(
+            st, native_on_loss=native_on_loss, fill_empty=native_on_loss, frame=frame)
         if sealed:
             _logger.info(
                 "composer: degraded card sealed chat=%s card=%s",
@@ -2783,6 +2824,7 @@ class FrameComposer:
 
     async def _seal_live_card(
         self, st: CardTurnState, *, native_on_loss: bool = False, fill_empty: bool = False,
+        frame: bool = False,
     ) -> bool:
         """对单张远端活跃卡执行 finalize_card 优雅收口（降级/GC/停机共用核心）.
 
@@ -2800,16 +2842,38 @@ class FrameComposer:
           返回 False（全文未落卡）；
         - native_on_loss（无返回值给宿主的收口路径）：全文未落卡时经原生
           通道补发本卡正文——内容永不静默丢失。帧路径不补发（返回值回落原生）。
+        - frame（第 5 轮）：正文帧写卡失败的降级收口（返回 False 时宿主原生补发
+          本帧）——全文未落卡时只原生补发卡上缺少的回拼长前段，不补发全文。
         """
-        if fill_empty:
-            # 第 3 轮（审计 A）：看门狗/孤卡/停机/回合收口降级同为终点——归属不明的
-            # 溢出前段先回拼（原生补发同样是全文）。
-            with contextlib.suppress(Exception):
-                self._rejoin_overflow_heads(st)
+        # 第 4 轮（I3）：所有收口路径（帧路径写卡失败降级、看门狗、孤卡、停机、回合收口
+        # 降级）在写最终正文/原生补发之前回拼被冲出正文的长段——不再只限 fill_empty。
+        # 降级瞬间正文可能仍在增长（final=False：末段后继未定，不作排除）。本次回拼
+        # 改写了正文时，全文未落卡即原生补发。
+        # 第 5 轮（问题 1）：frame=True（正文帧写卡失败、返回 None 后宿主会原生补发
+        # 本帧）时只原生补发卡上缺少的回拼长前段（按顺序、先于宿主补发本帧），绝不
+        # 补发全文——否则当前帧内容被发两次。非帧路径保持全文补发。
+        rejoined: list[str] = []
+        with contextlib.suppress(Exception):
+            rejoined = self._rejoin_overflow_heads(st)
+        if frame:
+            native_on_loss = bool(rejoined)
+        else:
+            native_on_loss = native_on_loss or bool(rejoined)
+
+        async def _deliver_on_loss(full: str) -> None:
+            if not frame:
+                await self._native_deliver(st, full)
+                return
+            # 卡上实际已展示的正文（含限长预览）里已有全文的前段不再补发。
+            shown = _norm_text(_strip_cont_marker(st.last_streamed_answer or ""))
+            missing = [t for t in rejoined if _norm_text(t) not in shown]
+            if missing:
+                await self._native_deliver(st, "\n".join(t.strip("\n") for t in missing))
+
         client = self._get_client()
         if client is None:
             if native_on_loss:
-                await self._native_deliver(st, _strip_cont_marker(st.answer_text or ""))
+                await _deliver_on_loss(_strip_cont_marker(st.answer_text or ""))
             return False
         overflow_text: str | None = None
         full_text: str | None = None
@@ -2851,19 +2915,19 @@ class FrameComposer:
                 str(st.card_id)[:12], exc_info=True,
             )
             if native_on_loss:
-                await self._native_deliver(
-                    st, overflow_text if overflow_text is not None
+                await _deliver_on_loss(
+                    overflow_text if overflow_text is not None
                     else _strip_cont_marker(st.answer_text or ""))
             return False
         if overflow_text is not None:
             if native_on_loss:
-                await self._native_deliver(st, overflow_text)
+                await _deliver_on_loss(overflow_text)
             return False
         # 返回值只回答“当前全文是否已落卡”；close 是否成功由独立状态跟踪，
         # 关流失败不得再触发原生全文重投。
         landed = (st.last_streamed_answer or "") == (st.answer_text or "")
         if not landed and native_on_loss:
-            await self._native_deliver(st, _strip_cont_marker(st.answer_text or ""))
+            await _deliver_on_loss(_strip_cont_marker(st.answer_text or ""))
         return landed
 
     async def seal_all_on_shutdown(self) -> int:
@@ -3084,7 +3148,6 @@ class FrameComposer:
         self._chat_lanes.clear()
         self._slot_threads.clear()
         self._anchor_sessions.clear()
-        self._recent_bodies.clear()
 
     # ── 页脚配置桥（插件 Config 惰性属性；异常回退 finalize 默认） ──────
     def _footer_fields(self) -> list[list[str]] | None:
@@ -3131,17 +3194,25 @@ def _answer_element_id() -> str:
 _RE_CONT_MARKER = re.compile(r"^（续 \d+）\n\n")
 
 
-def _is_boundary_line(line: str) -> bool:
-    """面板行是否为明确段边界（工具步骤行；💬 思考/说明中继与心跳等通知不算，审计 A）."""
-    return parse_progress_line(line)[0] == "tool" and not _is_notice_text(line)
-
-
 def _frame_landed(st: CardTurnState, content: str | None) -> bool:
     """降级收口后：本帧内容是否确已落在卡上（空帧视为已落；按空白归一化包含判定）."""
     frame = _norm_text(_strip_native_cursor(content or ""))
     if not frame:
         return True
     return frame in _norm_text(st.last_streamed_answer or "")
+
+
+def _displayed_body(st: CardTurnState) -> str:
+    """当前卡（及已确认落盘的前序续卡）实际已发往飞书的正文；未确认发出则为空."""
+    sent = st.last_streamed_answer or ""
+    if not sent.strip():
+        return ""
+    if st.cont_no <= 1:
+        return sent
+    tail = _strip_cont_marker(sent)
+    if st.cont_parts:
+        return "".join(st.cont_parts) + tail
+    return tail
 
 
 def _real_chat(slot: str) -> str:
