@@ -762,8 +762,14 @@ class TestLateFollowupFinal:
         await self._chain_until_followup_sealed(comp)
         assert client.cards["card2"]["closed"] == 1
         assert client.cards["card2"]["content"] == SEG_B
-        # base.py:4394 外层 _send_final_text(event=A)：reply_to = A 的锚点
-        r = await _final_send(comp, FINAL_B, reply=U1)
+        # base.py:4394 外层 _send_final_text(event=A)：reply_to = A 的锚点；
+        # 经 send_final_ledgered 投递，回合身份 = B 的终端入站 id（run_turn.py:222）。
+        # 第 6 轮：无身份终值不再改写已封卡（见 TestLateFinalWithoutTurnId）。
+        token = engine_mod.HOST_FINAL_TURN_ID.set(U2)
+        try:
+            r = await _final_send(comp, FINAL_B, reply=U1)
+        finally:
+            engine_mod.HOST_FINAL_TURN_ID.reset(token)
         assert r is not None and r.success and r.message_id == "om_msg_card2"
         assert client.cards["card2"]["content"] == FINAL_B  # 原卡正文更新为终值
         assert client.reopen_calls == ["card2"] and client.cards["card2"]["closed"] == 2
@@ -785,7 +791,21 @@ class TestLateFollowupFinal:
         comp, client = _make()
         await self._chain_until_followup_sealed(comp)
         client.fail_reopen = True
-        r = await _final_send(comp, FINAL_B, reply=U1)
+        attempts: list[str] = []
+        orig_reopen = client.cardkit_reopen_streaming
+
+        async def _counting_reopen(card_id, sequence=0):
+            attempts.append(card_id)
+            return await orig_reopen(card_id, sequence)
+
+        client.cardkit_reopen_streaming = _counting_reopen
+        # 第 6 轮：带 B 的回合身份才会走到改写（否则无身份分支提前交原生，测不到本路径）
+        token = engine_mod.HOST_FINAL_TURN_ID.set(U2)
+        try:
+            r = await _final_send(comp, FINAL_B, reply=U1)
+        finally:
+            engine_mod.HOST_FINAL_TURN_ID.reset(token)
+        assert attempts == ["card2"]  # 确实尝试过重开改写
         assert r is None  # 未展示 → 交 adapter 原生发送，绝不报成功
         assert client.cards["card2"]["content"] == SEG_B
 
@@ -2127,3 +2147,105 @@ class TestLateFinalTurnIdentity:
         assert r is not None and r.success
         assert client.cards["card1"]["content"] == SEG_B
         assert len(native_sent) == 1 and native_sent[0][1] == "收到"
+
+
+# ── 第 6 轮（审计）：无回合身份的迟到终值不得改写已封口的卡（最小兜底） ──
+LATE_A = "北京：今天晴，最高 25 度（A 的迟到终值）。"
+
+
+class TestLateFinalWithoutTurnId:
+    """A 回合进行中 B 排队执行；B 卡已显示自己的结论并封口、回合链仍未结束（未调 A 的
+    end_turn）。随后到达的迟到终值只有身份明确等于 B 卡锚时才可改写 B 卡；身份缺失
+    （notify / 插话 / carry-over 等未经 send_final_ledgered 的路径）一律交原生投递."""
+
+    async def _chain(self, comp):
+        await comp.begin_turn(CHAT, U1, session_key=SK)
+        await _segment(comp, FINAL_A, reply=U1)
+        assert await comp.begin_turn(CHAT, U2, session_key=SK) is True  # 封 A 卡
+        await _segment(comp, SEG_B, reply=U2)
+        await _progress(comp, TOOL1)
+        await _segment(comp, FINAL_B, reply=U2)  # B 卡显示自己的结论
+        assert await comp.end_turn(CHAT, U2, SUCCESS, session_key=SK) is True  # B 卡封口
+
+    @staticmethod
+    def _event(ledger):
+        return SimpleNamespace(message_id=U1, ledger_message_id=ledger,
+                               source=SimpleNamespace(chat_id=CHAT, thread_id=None))
+
+    async def test_no_turn_id_different_body_delivered_natively(self, monkeypatch):
+        """缺陷复现：无身份且正文不同 → B 卡正文不变、不重开；终值原生投递恰好一次."""
+        comp, client = _make()
+        adapter, native_sent, _edits = _frame_adapter(monkeypatch, comp, client)
+        await self._chain(comp)
+        assert client.cards["card1"]["content"] == FINAL_A
+        assert client.cards["card2"]["content"] == FINAL_B
+        assert client.cards["card2"]["closed"] == 1
+        assert engine_mod.HOST_FINAL_TURN_ID.get() is None
+        r = await adapter.send(CHAT, LATE_A, reply_to=U1, metadata={"notify": True})
+        assert r is not None and r.success
+        assert client.cards["card2"]["content"] == FINAL_B  # B 卡未被改写
+        assert client.cards["card1"]["content"] == FINAL_A
+        assert client.reopen_calls == [] and client.cards["card2"]["closed"] == 1
+        assert [n[1] for n in native_sent] == [LATE_A]  # 原生恰好一次
+        assert native_sent[0][2] == U1  # 气泡引用 A 的消息
+        assert client.oneshot_cards == []  # 是原生文本，未被一次性卡截走
+        # A 的终点钩子：不再补发、不碰 B 卡
+        await comp.end_turn(CHAT, U1, SUCCESS, session_key=SK)
+        assert [n[1] for n in native_sent] == [LATE_A]
+        assert client.cards["card2"]["content"] == FINAL_B
+        assert client.reopen_calls == []
+        assert sorted(client.footer_cards()) == ["card1", "card2"]
+        assert client.violations == []
+
+    async def test_same_turn_id_different_body_rewrites_card(self, monkeypatch):
+        """同身份正例：身份 = B 卡锚（U2）、正文不同 → 仍改写 B 卡（现有行为）."""
+        comp, client = _make()
+        adapter, native_sent, _edits = _frame_adapter(monkeypatch, comp, client)
+        await self._chain(comp)
+        r = await adapter.send_final_ledgered(
+            self._event(U2), SK, LATE_A, {"notify": True}, reply_to=U1)
+        assert r is not None and r.success and r.message_id == "om_msg_card2"
+        assert client.cards["card2"]["content"] == LATE_A
+        assert client.reopen_calls == ["card2"]
+        assert native_sent == [] and client.oneshot_cards == []
+        assert client.cards["card1"]["content"] == FINAL_A
+        assert engine_mod.HOST_FINAL_TURN_ID.get() is None
+
+    async def test_conflicting_turn_id_delivered_natively(self, monkeypatch):
+        """身份冲突：身份 = A（U1）≠ B 卡锚 → 原生投递，B 卡不变."""
+        comp, client = _make()
+        adapter, native_sent, _edits = _frame_adapter(monkeypatch, comp, client)
+        await self._chain(comp)
+        r = await adapter.send_final_ledgered(
+            self._event(U1), SK, LATE_A, {"notify": True}, reply_to=U1)
+        assert r is not None and r.success
+        assert client.cards["card2"]["content"] == FINAL_B
+        assert client.reopen_calls == []
+        assert [n[1] for n in native_sent] == [LATE_A]
+
+    async def test_no_turn_id_same_body_delivered_natively(self, monkeypatch):
+        """无身份且同文：交原生（现有行为），B 卡不变."""
+        comp, client = _make()
+        adapter, native_sent, _edits = _frame_adapter(monkeypatch, comp, client)
+        await self._chain(comp)
+        r = await adapter.send(CHAT, FINAL_B, reply_to=U1, metadata={"notify": True})
+        assert r is not None and r.success
+        assert client.cards["card2"]["content"] == FINAL_B
+        assert client.reopen_calls == [] and client.cards["card2"]["closed"] == 1
+        assert [n[1] for n in native_sent] == [FINAL_B]
+
+    async def test_plain_turn_final_without_turn_id_lands_on_card(self, monkeypatch):
+        """普通回合不回归：单回合无排队、无身份终值 → 写入当前卡，无额外原生消息."""
+        comp, client = _make()
+        adapter, native_sent, _edits = _frame_adapter(monkeypatch, comp, client)
+        await comp.begin_turn(CHAT, U1, session_key=SK)
+        await _segment(comp, SEG1, reply=U1)
+        await _progress(comp, TOOL1)
+        r = await adapter.send(CHAT, FINAL, reply_to=U1, metadata={"notify": True})
+        assert r is not None and r.success and r.message_id == "om_msg_card1"
+        assert await comp.end_turn(CHAT, U1, SUCCESS, session_key=SK) is True
+        assert len(client.order) == 1
+        assert client.cards["card1"]["content"] == FINAL
+        assert client.cards["card1"]["closed"] == 1 and client.footer_cards() == ["card1"]
+        assert client.reopen_calls == []
+        assert native_sent == [] and client.oneshot_cards == []

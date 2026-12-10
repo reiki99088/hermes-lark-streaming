@@ -1676,8 +1676,9 @@ class FrameComposer:
           历史回合缓存为准）时，才判定为同回合重复并补齐缺失定稿阶段；
         - 无卡锚、终值身份与当前卡锚冲突（如缺 ``ledger_message_id`` 回退到链首 U1）、
           或身份缺失且无法证明归属时，绝不据旧缓存确认成功，返回 None 交原生投递；
-        - 回合链仍在进行（外层未到终点）、未与当前卡锚冲突且内容尚未在当前卡展示时，
-          重开流式把正文写入当前卡（体积放得下且非续卡链才更新，失败交原生）。
+        - 仅当终值身份明确等于当前卡锚（``ident == anchor``）、回合链仍在进行（外层
+          未到终点）且内容尚未在当前卡展示时，重开流式把正文写入当前卡（体积放得下
+          且非续卡链才更新，失败交原生）；身份缺失时一律不改卡、交原生投递。
         """
         text = content or ""
         if not text.strip():
@@ -1709,6 +1710,15 @@ class FrameComposer:
         if not ident and displayed and norm == displayed:
             _logger.info(
                 "composer: late final without turn id matches sealed card (chat=%s card=%s) — native delivery",
+                st.chat_id[:12], str(st.card_id)[:12],
+            )
+            return None
+        if not ident:
+            # 第 6 轮（审计）：无回合身份（notify / 迟到插话 / carry-over 等绕过
+            # send_final_ledgered 的终值）无法证明属于当前卡——可能是外层回合 A 的
+            # 终值，改写会静默覆盖 B 卡正文。宁可多一个原生气泡，不串卡不吞内容。
+            _logger.info(
+                "composer: late final without turn id cannot prove ownership (chat=%s card=%s) — native delivery",
                 st.chat_id[:12], str(st.card_id)[:12],
             )
             return None
