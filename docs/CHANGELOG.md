@@ -1,5 +1,11 @@
 # 更新日志
 
+## 维护说明（fork，2026-12-11）
+
+- 本仓库为 reiki99088 维护的 fork（原仓库已停止维护并归档）。
+- 移除 `scripts/v1_load_smoke.py` 与 `tests/test_hermes_v1_compat.py`：二者依赖维护者本机的 Hermes 1.0.0 源码参考目录，不可移植。
+- README 更新安装地址（`https://github.com/reiki99088/hermes-lark-streaming.git`）、Issue 地址与默认分支（`adapt-1.0`）。
+
 ## v2.2.0（2026-12-10；一轮对话固定一张卡）
 
 > 背景：生产日志 2026-12-10 00:25–00:26（私聊）一轮任务开了 5 张卡，每张 answer_len 30–75 字，正是助手每次调工具前的一句开场说明。根因：宿主 `gateway/stream_consumer.py::_push_update` 在每个工具边界 `_send_or_edit(finalize=True, is_turn_final=False)`，edit 通道落到适配器 `edit_message(finalize=True)`——`is_turn_final` 不下发；未发过的短段甚至以 `send(notify=True)` 首发（与 `_send_final_text` 的回合终值同形）。插件见 finalize 即 `_finalize` 封卡，下一段 `send()` 无活跃卡 → 新建卡。

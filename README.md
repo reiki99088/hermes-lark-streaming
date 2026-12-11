@@ -9,9 +9,9 @@
 [![python](https://img.shields.io/badge/python-%3E%3D3.11%2C%3C3.15-informational)](#环境与路径)
 [![license](https://img.shields.io/badge/license-MIT-yellow)](#license)
 
-**v2.1.0 · 2026-12-09**
+**v2.2.0 · 2026-12-10**
 
-*回答流式入卡 · 工具与思考进入状态面板 · 澄清同卡续流 · 全程零 monkey-patch*
+*一轮一卡 · 回答流式入卡 · 工具与思考进入状态面板 · 澄清同卡续流 · 全程零 monkey-patch*
 
 <img src="assets/screenshots/img1.png" alt="流式卡片：agent loop 状态面板、流式回答与定稿页脚" width="560"/>
 
@@ -19,9 +19,11 @@
 
 ---
 
+> **维护说明**：原仓库（作者 Aowen-Nowor）已停止维护并归档。本仓库是由 reiki99088 继续维护的 fork，已适配 Hermes 1.0.0。项目沿用 MIT 协议，并保留原作者的版权声明。
+
 ## 这是什么
 
-`hermes-lark-streaming` 是一个独立分发的 Hermes **platform 插件**。插件 ID 是 `feishu-streaming-platform`，注册的平台名是 `feishu-streaming`，仓库主分支是 **`github_sync`**。
+`hermes-lark-streaming` 是一个独立分发的 Hermes **platform 插件**。插件 ID 是 `feishu-streaming-platform`，注册的平台名是 `feishu-streaming`，本 fork 的默认分支是 **`adapt-1.0`**。
 
 它与 Hermes 内置 `feishu` 的关系是「**内置适配器 + 出站卡片封装层**」：
 
@@ -35,8 +37,12 @@
 
 | 能力 | 行为 |
 |---|---|
-| 流式回答 | 使用与内置飞书一致的 edit/send 通道，将回答以打字机效果写入 CardKit 卡片并定稿 |
+| 流式回答 | 使用与内置飞书一致的 edit/send 通道，将回答以打字机效果写入 CardKit 卡片 |
+| 一轮一卡 | 一轮对话固定一张卡：助手在工具调用之间的中间说明折叠进状态面板，回合结束才封卡定稿，正文就是最终结论 |
+| 超长自动续卡 | 单卡约 29KB 上限，超出时按段落/换行切分到续卡（续卡正文首行标注「（续 2）」等），不切开代码块和表格 |
+| 长回复不丢头 | 宿主把超长回复切成多条消息时，回合结束时拼回同一正文，开头部分不会丢失 |
 | 状态面板 | 工具进度、思考与对话性 interim 信息进入同一卡片；纯回答回合不创建空面板 |
+| 长任务心跳 | 宿主的长任务心跳（「⏳ Working…」）只更新状态面板，不覆盖正文 |
 | 引用回复 | 有真实 `om_` 锚点时以回复形式发卡；已确认锚点不可用时直发，传输结果未知时禁止自动重试和原生二次投递 |
 | 澄清续流 | 澄清等待期暂停卡片，回答后尽量在同一张卡上继续；单选复用内置按钮卡，多选与开放题使用 CardKit 2.0 表单卡（`multi_select_static` / `input` + 提交回调） |
 | 回合外投递 | cron、命令回复、主动发送与无活跃卡的回合外定稿使用一次性静态卡；普通文本/媒体回合即使无工具调用也建 turn 卡（reasoning 进折叠面板），短回复也不另设字数门槛 |
@@ -81,10 +87,10 @@ FEISHU_CONNECTION_MODE=websocket
 ### 2. 用官方安装器安装
 
 ```bash
-hermes plugins install https://gitee.com/Aowen-Nowor/hermes-lark-streaming.git --yes-deps --enable
+hermes plugins install https://github.com/reiki99088/hermes-lark-streaming.git --yes-deps --enable
 ```
 
-该命令从真实 Gitee 仓库安装，解析 `plugin.yaml` 声明的依赖并启用 `feishu-streaming-platform`。默认跟踪仓库主分支 `github_sync`；不要把旧的 `master` 或开发分支当作主分支。
+该命令从本 fork 的 GitHub 仓库安装，解析 `plugin.yaml` 声明的依赖并启用 `feishu-streaming-platform`。默认跟踪本 fork 的默认分支 `adapt-1.0`；不要把旧的 `master` 或开发分支当作主分支。
 
 **Hermes ≥0.23.6（含 1.0.0）还需官方 `feishu` 插件**（本插件继承它的 `FeishuAdapter`）：
 
@@ -231,7 +237,7 @@ V1 是 standalone 钩子形态并可能向配置注入内容；V2 是独立 plat
 4. **安装 V2**
 
    ```bash
-   hermes plugins install https://gitee.com/Aowen-Nowor/hermes-lark-streaming.git --yes-deps --enable
+   hermes plugins install https://github.com/reiki99088/hermes-lark-streaming.git --yes-deps --enable
    ```
 5. **重新配置**
    - 将应用凭证放在当前 profile 的 `.env`；不要把旧 YAML 中的 secret 原样保留为新配置依据。
@@ -267,7 +273,7 @@ hermes gateway status
 先备份并切到内置 `feishu`，确认原生可用后，使用**完整 40 位 commit SHA**进行官方固定版本重装：
 
 ```bash
-hermes plugins install https://gitee.com/Aowen-Nowor/hermes-lark-streaming.git --force --ref <完整的40位commitSHA> --yes-deps --enable
+hermes plugins install https://github.com/reiki99088/hermes-lark-streaming.git --force --ref <完整的40位commitSHA> --yes-deps --enable
 ```
 
 随后恢复与该版本匹配的非机密配置，重启并验证。固定版本不会被普通 `plugins update` 自动移动；要换版本需显式选择新 SHA。
@@ -352,7 +358,7 @@ python -m pytest tests/e2e -q
 | 升级 Hermes ≥0.23.6 / 1.0.0 后 `feishu-streaming` 注册失败，报 `official 'feishu' plugin is not loaded` 或 `Feishu base adapter (FeishuAdapter) unavailable` | 飞书已移出核心：`hermes plugins install feishu` → `hermes plugins enable feishu`，保持 `platforms.feishu.enabled: false`，在网关外部重启。启动日志若出现“official 'feishu' plugin is active and platforms.feishu is (or will be) enabled”告警，说明内置平台会被同一凭证启用，按提示关闭 |
 | `config validation failed` / `No adapter available` | 用 `hermes config env-path` 确认凭证落在**当前 profile**；检查两个必需变量、插件 enabled、平台 enabled，再重启。注册不会替你写配置 |
 | 卡片与原生文本双回复 | 检查 `platforms.feishu.enabled=false` 与 `feishu-streaming=true`。共享 `.env` 可触发两个平台 env-enable，显式关闭内置平台不可省略 |
-| 插件已启用但依赖/API 缺失 | 运行 `hermes plugins doctor feishu-streaming-platform --ci`；需要用同一 Gitee URL 的官方安装流程修复依赖，不要向每个 generation 手工 pip |
+| 插件已启用但依赖/API 缺失 | 运行 `hermes plugins doctor feishu-streaming-platform --ci`；需要用同一仓库 URL（`https://github.com/reiki99088/hermes-lark-streaming.git`）的官方安装流程修复依赖，不要向每个 generation 手工 pip |
 | `install out of sync` 或桌面端环境异常 | 先保留报错全文并用官方插件 doctor/install 流程诊断；不要删除锁文件、杀进程或改写 Hermes 托管 venv |
 | 改了配置仍不生效 | 确认修改的是 `hermes config path/env-path` 返回的当前 profile 文件；在网关外部真正重启。`/aowen config reload` 只重读插件配置，不替代平台/凭证重启 |
 | 有卡片但没有打字机 | 检查 `streaming.enabled=true`，以及 `display.platforms.feishu-streaming.streaming` 未被设为 false |
@@ -366,11 +372,13 @@ python -m pytest tests/e2e -q
 
 ## Issue 与文档
 
-- [Gitee Issues](https://gitee.com/Aowen-Nowor/hermes-lark-streaming/issues)
+- [GitHub Issues](https://github.com/reiki99088/hermes-lark-streaming/issues)
 - [Issue 信息模板](docs/ISSUE_TEMPLATE.md)
 - [Agent 执行手册](docs/SKILL.md)
 - [配置与出站/API 契约](docs/API.md)
 - [更新日志](docs/CHANGELOG.md)
+
+`docs/` 下部分文档仍沿用原仓库的安装地址，安装与 Issue 地址以本 README 为准。
 
 ## License
 
