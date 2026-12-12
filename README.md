@@ -2,12 +2,13 @@
 
 # hermes-lark-streaming
 
-**Hermes Agent 飞书 CardKit v2.0 流式卡片平台插件**
+**Hermes Agent 飞书 / Lark CardKit 流式卡片平台插件 · reiki99088 维护版**
 
 [![platform](https://img.shields.io/badge/platform-feishu--streaming-teal)](#快速开始)
 [![hermes](https://img.shields.io/badge/hermes--agent-%E2%89%A50.23-grey)](https://github.com/NousResearch/hermes-agent)
 [![python](https://img.shields.io/badge/python-%3E%3D3.11%2C%3C3.15-informational)](#环境与路径)
-[![license](https://img.shields.io/badge/license-MIT-yellow)](#license)
+[![license](https://img.shields.io/badge/license-MIT-yellow)](#致谢与-license)
+[![upstream](https://img.shields.io/badge/upstream-Aowen--Nowor%2Fhermes--lark--streaming-lightgrey)](https://github.com/Aowen-Nowor/hermes-lark-streaming)
 
 **v2.2.0 · 2026-12-10**
 
@@ -19,7 +20,22 @@
 
 ---
 
-> **维护说明**：原仓库（作者 Aowen-Nowor）已停止维护并归档。本仓库是由 reiki99088 继续维护的 fork，已适配 Hermes 1.0.0。项目沿用 MIT 协议，并保留原作者的版权声明。
+## 来源与上游
+
+- **上游仓库**：[Aowen-Nowor/hermes-lark-streaming](https://github.com/Aowen-Nowor/hermes-lark-streaming)（https://github.com/Aowen-Nowor/hermes-lark-streaming），原作者 **Aowen-Nowor**。
+- **上游状态**：已归档为只读，并计划于 2027-01-01 转为私有，届时上述链接可能失效，因此在此记录本仓库的基线。
+- **基线**：本 fork 基于上游 **v2.0.36**（上游提交 `af22d6b`），此后的改动见下一节与 [更新日志](docs/CHANGELOG.md)。
+- **维护方式**：本仓库由 reiki99088 独立维护，不再向上游提交 PR。
+- **问题反馈**：请提交到本仓库的 [Issues](https://github.com/reiki99088/hermes-lark-streaming/issues)。
+
+## 本维护版的改动
+
+以 [docs/CHANGELOG.md](docs/CHANGELOG.md) 为准，相对上游 v2.0.36 的主要改动：
+
+- **v2.0.36（本地补丁）**：话题模式群里的回复卡片留在原话题内（`reply_in_thread`，回复失败时直发也投回原话题）。
+- **v2.1.0：适配 Hermes 1.0.0**：飞书基类改从官方 `feishu` 插件取得（旧内置路径兜底）；`plugin.yaml` 声明 `requires_plugins: [feishu]`；`register()` 按当前 profile 重新解析官方基类，多 profile 互不串用。
+- **v2.2.0：一轮一卡**：一轮对话固定一张卡，中间说明折叠进状态面板，回合结束才封卡；正文超出单卡约 29KB 上限时自动续卡；宿主切分的超长回复拼回同一正文，开头不丢；没有回合身份的迟到定稿作为原生消息发出，不再改写已封的卡。
+- **维护性清理**：移除依赖维护者本机环境的 v1 冒烟脚本与兼容测试；安装地址与默认分支改为本 fork 的 `adapt-1.0`。
 
 ## 这是什么
 
@@ -380,6 +396,8 @@ python -m pytest tests/e2e -q
 
 `docs/` 下部分文档仍沿用原仓库的安装地址，安装与 Issue 地址以本 README 为准。
 
-## License
+## 致谢与 License
 
-MIT
+感谢原作者 [Aowen-Nowor](https://github.com/Aowen-Nowor) 及上游全体贡献者——本插件的架构与绝大部分实现来自上游仓库 [Aowen-Nowor/hermes-lark-streaming](https://github.com/Aowen-Nowor/hermes-lark-streaming)。
+
+本项目以 [MIT](LICENSE) 协议发布，保留原作者的版权声明；本维护版的改动版权归 reiki99088。

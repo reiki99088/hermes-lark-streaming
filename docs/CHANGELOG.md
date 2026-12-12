@@ -5,6 +5,7 @@
 - 本仓库为 reiki99088 维护的 fork（原仓库已停止维护并归档）。
 - 移除 `scripts/v1_load_smoke.py` 与 `tests/test_hermes_v1_compat.py`：二者依赖维护者本机的 Hermes 1.0.0 源码参考目录，不可移植。
 - README 更新安装地址（`https://github.com/reiki99088/hermes-lark-streaming.git`）、Issue 地址与默认分支（`adapt-1.0`）。
+- 插件标题、说明与作者信息改为维护版并注明上游（README 标题区与「来源与上游」「本维护版的改动」「致谢与 License」章节、`plugin.yaml` 的 label/description/author、`pyproject.toml` 的 description/authors/urls、`LICENSE` 新增维护者版权行）；上游为 https://github.com/Aowen-Nowor/hermes-lark-streaming （基线 v2.0.36，`af22d6b`）。版本号不变（2.2.0）。
 
 ## v2.2.0（2026-12-10；一轮对话固定一张卡）
 

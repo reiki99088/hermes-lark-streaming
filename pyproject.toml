@@ -21,7 +21,7 @@ name = "hermes-lark-streaming"
 # value in lockstep with it (tests/test_version.py asserts
 # pyproject == plugin.yaml == __version__).
 version = "2.2.0"
-description = "Feishu/Lark CardKit v2.0 streaming cards for Hermes Agent — plugin edition"
+description = "Feishu/Lark CardKit v2.0 streaming cards for Hermes Agent — reiki99088 maintained fork (upstream: Aowen-Nowor/hermes-lark-streaming)"
 readme = "README.md"
 license = {text = "MIT"}
 # v2.0.12：与 hermes 官方完全对齐（hermes-agent pyproject.toml:10-15）：
@@ -30,6 +30,7 @@ license = {text = "MIT"}
 #   为了让旧 Python 上的既有安装能走完升级步骤（tests/compat 更新器契约）。
 requires-python = ">=3.11,<3.15"
 authors = [
+    {name = "reiki99088"},
     {name = "Aowen-Nowor"},
 ]
 dependencies = [
@@ -46,6 +47,12 @@ dependencies = [
     "lark-oapi>=1.6.4,<2.0",
     "PyYAML>=6.0,<7.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/reiki99088/hermes-lark-streaming"
+Repository = "https://github.com/reiki99088/hermes-lark-streaming"
+Upstream = "https://github.com/Aowen-Nowor/hermes-lark-streaming"
+Issues = "https://github.com/reiki99088/hermes-lark-streaming/issues"
 
 # Dev tooling is a PEP 735 dependency-group, not a package extra: the plugin
 # is metadata-only (no build backend, no wheel, no package consumers), so
